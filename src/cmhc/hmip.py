@@ -93,8 +93,14 @@ def _build_form(
         form["Frequency"] = frequency
 
     for i, (key, value) in enumerate(table.filters.items()):
-        # HMIP expects multi-value filters as repeated form keys, not comma-
-        # joined. httpx serializes list values by repeating the key.
+        # GOTCHA: httpx serializes a list value as repeated form keys, but HMIP
+        # honours only the FIRST value -- it does not union them. A multi-value
+        # filter silently narrows the result to its first category and still
+        # returns 200 with plausible-looking numbers. So catalogue filters
+        # should be single-valued, e.g. ["All"] to collapse a dimension. Seen
+        # twice: RMS `season` (only October survives) and SCSS dimension-1 /
+        # dimension-18 (Homeowner-only / Single-only tables). See
+        # docs/DATA_DISCOVERY.md 2026-10-02.
         form[f"AppliedFilters[{i}].Key"] = key
         form[f"AppliedFilters[{i}].Value"] = value
 

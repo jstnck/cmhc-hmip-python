@@ -71,7 +71,8 @@ _METRICS = [
 def _portal_commit() -> str:
     try:
         return subprocess.run(
-            ["git", "rev-parse", "--short", "HEAD"],
+            # --dirty: a build from uncommitted code must not claim HEAD built it.
+            ["git", "describe", "--always", "--dirty"],
             cwd=PROJECT_ROOT, capture_output=True, text=True, check=True,
         ).stdout.strip()
     except Exception:

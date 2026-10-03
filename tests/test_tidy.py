@@ -2,7 +2,16 @@ from datetime import date
 
 import pytest
 
-from cmhc.tidy import _parse_period, tidy
+from cmhc.tidy import _parse_number, _parse_period, tidy
+
+
+def test_parse_number_strips_trailing_percent():
+    """Scss 1.2.6 publishes '93.2 %'; before the fix every cell parsed to null
+    and the whole table looked suppressed."""
+    assert _parse_number("93.2 %") == 93.2
+    assert _parse_number("100.0%") == 100.0
+    assert _parse_number("1,234.5") == 1234.5
+    assert _parse_number("**") is None
 
 
 SIMPLE_CSV = b""" Historical Starts by Dwelling Type \r

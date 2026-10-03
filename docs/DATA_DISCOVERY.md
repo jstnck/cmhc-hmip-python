@@ -481,7 +481,9 @@ Verified against the Ontario MMA Affordable Residential Units Bulletin (`data.on
 
 **Pending.** None — this is a stable upstream shape, not a bug to re-check. Worth keeping in mind if a future mart ever needs a Canada-level Under Construction figure: no `All` variant exists for it at all (only the three population-threshold cuts), so it simply isn't representable as a single national total from HMIP.
 
-**Refs.** `data/raw/Scss/5.7.2/Canada.csv`, `data/raw/Scss/5.11.2/Canada.csv`. `tests/test_dmt_scss.py::test_normalize_canada_total_category_only_touches_dwelling_type_total`.
+**Refs.** `data/raw/Scss/5.7.2/Canada.csv`, `data/raw/Scss/5.11.2/Canada.csv`.
+
+**Update (same day).** Canada was dropped from the mart altogether — see the sawtooth entry below. The `'Total'`→`'All'` normalization and the bucket exclusion went with it; `build_dmt_scss._is_mart_table` now admits only `Default` time-series tables.
 
 ---
 
@@ -510,3 +512,74 @@ Verified against the Ontario MMA Affordable Residential Units Bulletin (`data.on
 **Pending.** Confirm against CMHC's published quarterly commentary or the mountainMath/cmhc package's own usage notes (if any) next time this series actually matters for an analysis. Worth checking whether the `10k`/`50k`/`Metro` Canada buckets (excluded from the mart, see the entry above) show the same sawtooth — if they don't, that would support the "rural/small-centre survey cadence" hypothesis; if they do too, the cause is elsewhere.
 
 **Refs.** `data/raw/Scss/5.7.2/Canada.csv`, `data/raw/Scss/5.11.2/Canada.csv`.
+
+**Update (same day, after the filter fix).** With Ontario correctly re-pulled, the Canada "All Areas" series doesn't reconcile: Ontario's own monthly starts sum to 44–62% of Canada's annual total (2019: 67,870 of 121,433; 2025: 62,561 of 141,954), where roughly a third would be expected. `5.7.2` ignores filters, so this isn't the filter bug. Canada dropped from `cmhc_scss.duckdb` rather than ship a national figure we can't reconcile. Cause still open.
+
+---
+
+### 2026-10-02 — SCSS filters: HMIP honours only the first value of a repeated filter key
+
+**Finding.** An external review of the first `cmhc_scss.duckdb` build compared CMA totals against StatCan's copy of the same CMHC data (table 34-10-0154) and found Dwelling Type tables carrying ~1% of real apartment starts and ~55% of total starts, and Intended Market tables whose "All" equalled the Dwelling Type "Single" figure in 61,179 of 65,552 cells. Verified live against HMIP for Ottawa CMA, Aug 2026 starts (`1.2.1`):
+
+| Filters sent | Apartment | All |
+|---|---|---|
+| catalogue (`dimension-18` = all 5 markets, `dimension-1` = all 5 types) | 0 | 366 |
+| `dimension-18` full list only | 0 | 366 |
+| `dimension-1` full list only | 841 | 1,235 |
+| none | 841 | 1,235 |
+| `dimension-18` = `["All"]` | 841 | 1,235 |
+
+Mirror case on `1.16.1` (Intended Market): catalogue filters give Rental 0 / All 183 (= the Single figure); `dimension-1` = `["All"]` gives Rental 565 / All 1,235. Confirmed across every SCSS series at province, CMA and CSD level (e.g. Toronto under construction `1.9.3`: 4,151 → 91,584; Ontario completions `1.2.2`: 1,520 → 5,901). The Canada "All Areas" tables (`5.7.2`, `5.11.2`) return identical output with or without filters — unaffected.
+
+**Why.** `SCSS_FILTERS` applied both `dimension-1` (Dwelling Type) and `dimension-18` (Intended Market) to every SCSS table, each with its full category list. `hmip._build_form` posts a list as repeated `AppliedFilters[i].Value` keys, and HMIP binds only the first one — so `dimension-18` became `Homeowner` and `dimension-1` became `Single`. Filtering a table's *own* breakout dimension is a no-op, which is why each table family was broken by the other dimension's filter only. HMIP returns 200 with plausible numbers either way, so nothing failed. Same mechanism as the RMS `season` filter (PROGRESS.md open item #13), which only ever returns October. Ported from mountainMath/cmhc, so the upstream R package likely has the same bug.
+
+**Action.** Replaced `SCSS_FILTERS` with `SCSS_FILTERS_BY_DIMENSION`: each table pins the dimension it does *not* break out to exactly `["All"]` and leaves its own dimension unfiltered. Gotcha documented at the serialization site (`hmip._build_form`). Regression test `test_catalogue.py::test_scss_pins_the_other_dimension_to_all`. Added a build-time invariant to `build_dmt_scss.py` — the Dwelling Type "All" and Intended Market "All" totals must match for every (metric, geo, period) that has both, or the build fails. That check needs no external data and would have caught this before the mart shipped.
+
+**Also found while verifying.** `1.2.6` (Share Absorbed at Completion) was 100% null — not suppression: HMIP publishes `93.2 %` and `tidy._parse_number` rejected the `%` suffix. Fixed; `test_tidy.py::test_parse_number_strips_trailing_percent`. That table alone was 327,760 of the mart's 720,544 "suppressed" rows; most of the rest were Homeowner-only cells genuinely empty for apartments (Toronto Length of Construction: 402 nulls before the fix, 4 after).
+
+**Result.** Re-pulled Canada, Ontario and the 43 Ontario CMAs with the fixed filters: 516/516 CMA requests ok, 0 errors. That includes the 8 CMAs that used to 500 on 12 Scss tables (PROGRESS.md issue 1b) — those errors were most likely a side effect of the same bug. Rebuilt mart passes the new dimension-total check everywhere; Ottawa Aug 2026 starts 1,235 (was 366); Ontario apartment starts 2022 / 2024 are 50,803 / 45,936 vs StatCan's 51,055 / 46,096 — those are StatCan 34-10-0135 all-areas totals, not 34-10-0154 as first written (34-10-0154, centres 10,000+, gives 48,837 / 44,267; correction and figures from a second external review). Mart-wide suppression fell from 18% to 11% (14% once CSDs were added), all of it in the two per-unit metrics.
+
+**Pending.** Ontario CSDs re-pulled later the same day (the 12 time-series tables only; 2,004 ok, 12 errors all on the blank-name lookup row) and added to the mart. Other provinces partially re-pulled. Not yet done: a month-by-month comparison against StatCan 34-10-0154 (the reviewer reports single-detached starts already match exactly in 5,028 of 5,904 CMA-months). Worth filing upstream with mountainMath/cmhc.
+
+**Refs.** `scripts/probe_table.py 1.2.1 --geo Ottawa` reports "catalogue filters work as-is" for this exact bug — it only classifies ok / empty / HTTP error, so a filter that narrows without emptying passes. (The response size does shift when `dimension-18` is toggled: 12,913 bytes without it, 12,169 with.) Compare parsed values across variants, not outcomes. StatCan table 34-10-0154.
+
+---
+
+### 2026-10-02 — SCSS listing tables measure a different universe; province ≠ sum of CMAs
+
+**Finding.** Two things surfaced rebuilding the Scss mart after the filter fix.
+
+1. *The Centres listing is not a duplicate of the province series.* `1.1.1.3` (Starts, Centres breakdown) queried at Ontario returns a single row: "Starts by Dwelling Type (in Census Metropolitan Areas, Census Agglomerations, and other selected municipalities with at least 10,000 people)" — Aug 2026 total **3,882**. Ontario's own time series `1.2.1` gives **3,562** for the same month. Same category names (except `Total` vs `All`), different universe. The mart's `is_canonical` dedup had treated them as duplicate paths of one cell — 16 of 21 such "duplicates" carried different values — and the stray `Total` row survived as canonical. By contrast, listing tables queried at Canada (`1.1.1.2`, `1.4.1.2`, Provinces breakdown) did match Ontario's series exactly.
+2. *The province series isn't the sum of its CMAs month by month.* Aug 2026 matches exactly (3,562 = sum of the 43 CMAs), which first suggested "province = CMAs + CAs". It doesn't hold generally: 2,066 of 2,200 (count-metric, month) pairs differ. Annually the CMAs sum to 88–98% of Ontario (1990: 88%, 2025: 98%); single months differ in both directions (Jan 2026 starts: CMAs 5,676 vs Ontario 4,267; Mar 2026: 3,494 vs 5,042; Feb, May, Jul, Aug 2026 match exactly). The pattern looks quarterly.
+
+**Why.** (1) HMIP's listing breakdowns aren't just re-cuts of the per-geo time series — the Centres listing at a province aggregates a broader set of municipalities than the province's own series. (2) Unknown. Plausibly smaller centres are surveyed on a quarterly cycle and land in the province series and the CMA series in different months; that would also fit Canada's Q1/Q3 sawtooth. Not confirmed.
+
+**Action.** `build_dmt_scss._is_mart_table` now admits only each geography's own `Historical Time Periods` tables (`geo_filter = Default`) — 12 table_ids. Listing tables add only the latest month for geos the mart already queries directly, so nothing is lost. Every cell now has one source; `is_canonical` is TRUE throughout. (2) is documented in `docs/DATAMART_SCSS.md` "Column conventions" with the advice to compare levels on annual totals.
+
+**Related, at CSD level.** Summing a CMA's CSDs reproduces the CMA exactly in 98% of 2020s months but only 64% of 1990s months, always summing *low* where it differs (full series: Midland 61%, Hawkesbury 71%, Hamilton 82%). The CSD list is 2021-census vintage, which fits 1998–2003 amalgamations and CMA boundary growth; Hawkesbury also extends into Quebec. Unlike (2), this has a plausible mechanism and a clear time trend.
+
+**Pending.** Root cause of (2). The rental mart's `is_canonical` makes the same "listing = duplicate" assumption for Rms — worth checking whether its non-canonical rows carry the same values as their canonical twins, the way this check did for Scss.
+
+**Update (same day).** (2) is mostly explained — see the next entry: 20 CMAs publish quarterly and the province books them in quarter-end months. The annual range is 87–98% (1993 low), not 88–98% as first written.
+
+**Refs.** `data/raw/Scss/1.1.1.3/Ontario.csv` (subtitle states the ≥10,000 universe). Mismatch query: join `scss_observations` non-canonical rows to their canonical twin on (metric_id, geo_id, period, dimension, category) and compare `value`.
+
+---
+
+### 2026-10-02 — SCSS: quarterly areas, a 2023–24 completions gap, and build provenance
+
+**Finding.** A second external review of the rebuilt mart flagged nine points; seven checked out against the data, two were scoping notes (their own build now runs the CMA-by-CMA StatCan 34-10-0154 comparison; the guide's relative links broke outside this repo).
+
+1. *Quarterly areas.* 20 of the 43 CMAs and 46 CSDs publish quarterly, not monthly — rows only in Jan/Apr/Jul/Oct (`tidy._parse_period` dates `2026/Q1` as 2026-01-01). This explains most of the province-vs-CMA gap logged above: in 2026 the province equals the sum of the 23 monthly CMAs exactly except in quarter-end months, where it books the quarterly areas. Jan 2026 CMA excess (5,676 − 4,267) = the quarterly areas' Q1 total, 1,409. Before 2020 the monthly CMAs never match exactly; that part is unexplained.
+2. *2023–24 completions gap.* Completions are 0 for all of 2023 and 2024 in 20 CMAs (17 quarterly + Kawartha Lakes, North Bay, Sarnia) and 55 CSDs, all with completions before and after; Owen Sound, Stratford, Tillsonburg have the same hole in a different shape. It carries into Absorbed Units (~0), Length of Construction and Share Absorbed (all `**`), and Under Construction, which inflates because nothing is drawn off the stock (Collingwood + Timmins + Sarnia + North Bay + Kawartha Lakes: 13,700 → 21,558 → 31,470 for 2022–24, back to 23,109 in 2025). Starts and the province series are unaffected. Not real zeros — a collection gap.
+3. *Absorption scope.* HMIP's table titles say "Absorbed Homeowner and Condominium Units" and "Inventory of Completed and Unabsorbed Homeowner and Condominium Units" — sold units only, no rental; Absorbed Units' Intended Market has Homeowner / Condo / All only. The `Unknown` intended market appears only for Starts and Under Construction.
+4. *Provenance.* `_meta.portal_commit` was `git rev-parse HEAD`: the first (bad) Scss mart reads `81d62f1` though it was committed in `967b029`, and the rebuilt one read `967b029` though built from uncommitted code.
+5. *Attribution.* The Ontario apartment-starts check compared against StatCan 34-10-0135 (all areas), not 34-10-0154 (centres 10,000+).
+
+**Why.** (1) CMHC surveys smaller CAs quarterly. (2) Unknown — the timing and the set of places (CAs and their municipalities) suggest CMHC stopped or deferred completion follow-ups in smaller centres for two years. (4) `rev-parse HEAD` can't see a dirty working tree.
+
+**Action.** Docs only for (1)–(3) and (5): `DATAMART_SCSS.md` and `SCSS_GUIDE.md` now describe quarterly areas, the gap (with an exclusion query), absorption scope, and the corrected StatCan table; the guide uses plain repo paths so it reads correctly when shipped beside the `.duckdb`. The gap cells are left in the data, not nulled. (4): both mart builders now record `git describe --always --dirty`; commit code before rebuilding a mart so `_meta` names the exact code.
+
+**Pending.** Cause of the 2023–24 gap; whether to null or flag those cells in the mart; whether to re-date quarterly rows (project-wide convention is start-of-period).
+
+**Refs.** `SELECT geo_name FROM starts_by_dwelling_type GROUP BY 1 HAVING count(DISTINCT extract(month FROM period)) < 12`; gap query in `data/marts/SCSS_GUIDE.md`.

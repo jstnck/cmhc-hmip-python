@@ -97,30 +97,40 @@ def test_is_canonical_independent_per_cell():
     assert out["is_canonical"].sum() == 2
 
 
-# --- Canada 'Total' -> 'All' normalization -----------------------------------
+# --- Dwelling Type 'All' == Intended Market 'All' check -----------------------
 
-def test_normalize_canada_total_category_only_touches_dwelling_type_total():
-    df = pl.DataFrame({
-        "dimension": ["Dwelling Type", "Dwelling Type", "Intended Market"],
-        "category":  ["Total", "Single", "Total"],
-    })
-    out = bm._normalize_canada_total_category(df)
-    assert out["category"].to_list() == ["All", "Single", "Total"]
+def _total(dimension, value, period="2023-07-01", geo_id="CMA:35535", category="All"):
+    return {"metric_id": 1, "geo_id": geo_id, "period": period, "dimension": dimension,
+            "category": category, "value": value, "is_canonical": True}
+
+
+def test_dimension_total_check_flags_the_filter_bug_shape():
+    # Toronto July 2023 starts as the buggy mart had them: 977 vs 472.
+    fact = pl.DataFrame([_total("Dwelling Type", 977.0), _total("Intended Market", 472.0)])
+    assert bm._dimension_total_mismatches(fact).height == 1
+
+
+def test_dimension_total_check_passes_when_totals_agree():
+    fact = pl.DataFrame([
+        _total("Dwelling Type", 1235.0), _total("Intended Market", 1235.0),
+        # Non-'All' categories and one-sided cells (Share Absorbed has no Intended Market) are ignored.
+        _total("Dwelling Type", 841.0, category="Apartment"),
+        _total("Dwelling Type", 93.9, geo_id="CMA:35505"),
+    ])
+    assert bm._dimension_total_mismatches(fact).height == 0
 
 
 # --- geo_level assignment ----------------------------------------------------
 
-def test_assign_geo_level_matches_canada_literally():
+def test_assign_geo_level_drops_out_of_scope_geographies():
     df = pl.DataFrame({
-        "geography": ["Canada", "Ontario", "Ottawa", "Unmatched Place"],
-        "sub_geography": [None, None, None, None],
-        "survey": ["Scss"] * 4,
-        "table_id": ["1.2.1"] * 4,
+        "geography": ["Canada", "Quebec", "Ontario", "Ottawa", "Montréal"],
+        "sub_geography": [None] * 5,
+        "survey": ["Scss"] * 5,
+        "table_id": ["1.2.1"] * 5,
     })
     df = bm._normalize_geo(df)
     out = bm._assign_geo_level(df, provinces={"Ontario"}, cmas={"Ottawa"}, csds=set())
     levels = dict(zip(out["geo_name"].to_list(), out["geo_level"].to_list()))
-    assert levels == {"Canada": "Canada", "Ontario": "Province", "Ottawa": "CMA"}
-    # The unmatched geography (e.g. a non-Ontario CMA from an incidental
-    # Canada-wide listing) is dropped, not kept with a null level.
-    assert "Unmatched Place" not in out["geo_name"].to_list()
+    # Canada, other provinces and non-Ontario CMAs are dropped, not kept with a null level.
+    assert levels == {"Ontario": "Province", "Ottawa": "CMA"}

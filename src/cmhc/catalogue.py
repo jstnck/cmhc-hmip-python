@@ -43,13 +43,16 @@ GEO_CODES_RMS_QUARTILES = {
     "Census Subdivision": 4,
 }
 
-DWELLING_TYPES = ["Single", "Semi-detached", "Row", "Apartment", "All"]
-INTENDED_MARKETS = ["Homeowner", "Rental", "Condo", "Co-op", "All"]
 BEDROOM_TYPES = ["Bachelor", "1 Bedroom", "2 Bedroom", "3 Bedroom +", "Total"]
 
-SCSS_FILTERS = {
-    "dimension-18": INTENDED_MARKETS,
-    "dimension-1": DWELLING_TYPES,
+# Each SCSS table breaks out one dimension; the other (dimension-1 = Dwelling
+# Type, dimension-18 = Intended Market) must be pinned to "All". HMIP honours
+# only the first value of a repeated filter key, so sending the full category
+# list silently filtered Dwelling Type tables to Homeowner-only and Intended
+# Market tables to Single-only. See docs/DATA_DISCOVERY.md 2026-10-02.
+SCSS_FILTERS_BY_DIMENSION = {
+    "Dwelling Type":   {"dimension-18": ["All"]},
+    "Intended Market": {"dimension-1": ["All"]},
 }
 TENURE_FILTER = {"Tenure": ["Total", "Renters", "Owners"]}
 
@@ -101,12 +104,14 @@ def _expand_scss_snapshot() -> list[Table]:
         # Dwelling Type dimension — every series has it
         for geo, g_code in geos.items():
             table_id = f"1.{_DWELLING_DIM_CODE}.{s_code}.{g_code}"
-            out.append(Table("Scss", series, "Dwelling Type", geo, table_id, filters=SCSS_FILTERS))
+            out.append(Table("Scss", series, "Dwelling Type", geo, table_id,
+                             filters=SCSS_FILTERS_BY_DIMENSION["Dwelling Type"]))
         # Intended Market dimension — only if the series defines it
         if d_intended_code is not None:
             for geo, g_code in geos.items():
                 table_id = f"1.{d_intended_code}.{s_code}.{g_code}"
-                out.append(Table("Scss", series, "Intended Market", geo, table_id, filters=SCSS_FILTERS))
+                out.append(Table("Scss", series, "Intended Market", geo, table_id,
+                                 filters=SCSS_FILTERS_BY_DIMENSION["Intended Market"]))
     return out
 
 
@@ -116,11 +121,13 @@ def _expand_scss_timeseries() -> list[Table]:
     for series, s_code, h_dw, d_intended_code, h_int, _geo_set in _SCSS_SNAPSHOT_SPECS:
         # Dwelling Type time series
         table_id = _SCSS_TS_OVERRIDES.get((series, "Dwelling Type"), f"1.{h_dw}.{s_code}")
-        out.append(Table("Scss", series, "Dwelling Type", "Historical Time Periods", table_id, filters=SCSS_FILTERS))
+        out.append(Table("Scss", series, "Dwelling Type", "Historical Time Periods", table_id,
+                         filters=SCSS_FILTERS_BY_DIMENSION["Dwelling Type"]))
         # Intended Market time series
         if d_intended_code is not None:
             table_id = _SCSS_TS_OVERRIDES.get((series, "Intended Market"), f"1.{h_int}.{s_code}")
-            out.append(Table("Scss", series, "Intended Market", "Historical Time Periods", table_id, filters=SCSS_FILTERS))
+            out.append(Table("Scss", series, "Intended Market", "Historical Time Periods", table_id,
+                             filters=SCSS_FILTERS_BY_DIMENSION["Intended Market"]))
     return out
 
 
@@ -259,7 +266,7 @@ def _canada_tables() -> list[Table]:
         ("Under Construction", "Intended Market", "Historical Time Periods", "Metro", "1.16.3.4"),
     ]
     return [
-        Table("Scss", s, d, b, tid, geo_filter=gf, filters=SCSS_FILTERS)
+        Table("Scss", s, d, b, tid, geo_filter=gf, filters=SCSS_FILTERS_BY_DIMENSION[d])
         for s, d, b, gf, tid in rows
     ]
 

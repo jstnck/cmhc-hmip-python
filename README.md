@@ -12,7 +12,7 @@ CMHC changes filter shapes and table identifiers without notice, and the R packa
 
 Schema, column conventions, and example queries: [docs/DATAMART.md](docs/DATAMART.md).
 
-`data/marts/cmhc_scss.duckdb` is the same design applied to the Starts and Completions Survey — starts, completions, units under construction, and absorption, for Canada + provinces + Ontario CMAs + Ontario CSDs.
+`data/marts/cmhc_scss.duckdb` is the same design applied to the Starts and Completions Survey — starts, completions, units under construction, and absorption since 1990 (monthly; quarterly for smaller centres), for Ontario, its 43 CMAs, and the 167 municipalities inside them. ~50 MB.
 
 Schema, column conventions, and example queries: [docs/DATAMART_SCSS.md](docs/DATAMART_SCSS.md).
 

@@ -1,68 +1,70 @@
 # CMHC Starts & Completions Data Mart
 
-A single-file DuckDB extract of CMHC's Starts and Completions Survey (Scss) — housing
-starts, completions, units under construction, and the related absorption series. Built
-from the project's parquet archive (`data/clean/Scss/*.parquet`) into one portable
-`.duckdb` file an analyst can query directly with SQL.
+A single-file DuckDB extract of CMHC's Starts and Completions Survey (Scss) for Ontario —
+housing starts, completions, units under construction, and the related absorption series,
+from January 1990: monthly for most areas, quarterly for 20 smaller centres. Built from the
+project's parquet archive (`data/clean/Scss/*.parquet`) into one portable `.duckdb` file an
+analyst can query directly with SQL.
 
 > Looking for "how do I query X"? See [SCSS_GUIDE.md](../data/marts/SCSS_GUIDE.md) — an
 > ERD plus an example-query cookbook. This doc is the schema/conventions reference. Both
-> docs mirror [DATAMART.md](DATAMART.md) / [DATAMART_GUIDE.md](../data/marts/DATAMART_GUIDE.md)
-> for the rental mart — read those first if anything here is under-explained; the two
-> marts share almost all their design decisions.
-
-This doc covers:
-- What's in the file and how it's structured
-- Column conventions the analyst needs to know
-- How to query it (worked examples)
-- What's deliberately excluded
-- How the file is rebuilt and refreshed
-- Known limits
+> mirror [DATAMART.md](DATAMART.md) / [DATAMART_GUIDE.md](../data/marts/DATAMART_GUIDE.md)
+> for the rental mart; the two marts share most of their design.
 
 ---
 
 ## Scope
 
-**Source:** one survey — Scss (Starts and Completions Survey).
+**Source:** one survey — Scss (Starts and Completions Survey), from each geography's own
+`Historical Time Periods` table (12 HMIP tables, listed in `metrics.source_table_ids`).
 
-| Series | What it covers |
-|---|---|
-| Starts | Dwelling units that broke ground in the period |
-| Completions | Dwelling units finished in the period |
-| Under Construction | Dwelling units mid-build at period end |
-| Length of Construction | Average months from start to completion |
-| Absorbed Units | Completed units sold (homeowner) or rented (rental) in the period |
-| Share Absorbed at Completion | % of a completion cohort already absorbed by the time it completes |
-| Unabsorbed Inventory | Completed units still unsold/unrented — standing inventory |
+| Series | What it covers | Unit |
+|---|---|---|
+| Starts | Dwelling units that broke ground in the period | units |
+| Completions | Dwelling units finished in the period | units |
+| Under Construction | Dwelling units mid-build at period end | units |
+| Length of Construction | Average months from start to completion | months |
+| Absorbed Units | Newly completed **homeowner and condominium** units sold in the period. Rental units aren't tracked | units |
+| Share Absorbed at Completion | % of newly completed homeowner and condominium units already sold at completion | % |
+| Unabsorbed Inventory | Completed homeowner and condominium units still unsold at period end | units |
 
-Each series (except Length of Construction's exceptions noted below) is tracked by two
-dimensions: **Dwelling Type** (Single / Semi-Detached / Row / Apartment / All) and
-**Intended Market** (Homeowner / Rental / Condo / Co-Op / Unknown / All). Share Absorbed
-at Completion and Unabsorbed Inventory carry Dwelling Type only — CMHC doesn't publish
-an Intended Market cut for them.
+The three absorption series take their scope from HMIP's own table titles ("Absorbed
+Homeowner and Condominium Units", "Inventory of Completed and Unabsorbed Homeowner and
+Condominium Units").
 
-**Geographic coverage:**
+Dimensions: **Dwelling Type** (Single / Semi-Detached / Row / Apartment / All) for every
+series. **Intended Market** for five series, with categories varying by series: Homeowner /
+Rental / Condo / Co-Op / All throughout; `Unknown` only for Starts and Under Construction;
+Absorbed Units has Homeowner / Condo / All only. No Intended Market cut for Share Absorbed at
+Completion or Unabsorbed Inventory.
 
-- **Canada** — the national total, where CMHC publishes one (see "Known limits": Under
-  Construction has no single national figure upstream).
-- **13 provinces/territories** — full monthly history for every series.
-- **Ontario CMAs** — full monthly history, direct-queried per CMA (mirrors the rental
-  mart's Ontario scope).
-- **Ontario CMA-member CSDs** — full monthly history where CMHC publishes it, plus
-  placeholder rows (no observations) for CMA-member CSDs it doesn't.
+**Geographic coverage:** Ontario province + 43 Ontario CMAs + 167 Ontario CSDs
+(municipalities). "CMA" follows CMHC's "Centres" usage — Census Metropolitan Areas *and*
+Census Agglomerations (Collingwood, Petawawa, Timmins, …), same as the rental mart. The CSDs
+are every municipality inside one of those CMAs (`csds_ontario_cma_members.csv`, 2021
+census); all 167 have data, so there are no placeholder rows. Exact counts are in `_meta`.
 
-**Out of scope:** CMAs/CSDs outside Ontario. HMIP's Canada-wide "Centres" listing
-incidentally returns a one-period snapshot for every Canadian CMA while pulling Canada's
-own data, but this mart filters that down to Ontario CMAs only, for symmetry with the
-CSD level (which is Ontario-only by construction — `csds_ontario_cma_members.csv` has no
-other-province rows). Widen scope by running `pull_cmas.py --surveys Scss` without
-`--province` and adapting `build_dmt_scss.py`'s `_geography_universe()`.
+**Quarterly areas.** 20 of the 43 CMAs — Brockville, Centre Wellington, Cobourg, Collingwood,
+Elliot Lake, Essa, Hawkesbury, Ingersoll, Kenora, Midland, Orillia, Owen Sound, Pembroke,
+Petawawa, Port Hope, Stratford, Tillsonburg, Timmins, Wasaga Beach, Woodstock — and 46 CSDs
+are published **quarterly**, not monthly. Find them with
+`HAVING count(DISTINCT extract(month FROM period)) < 12` (see the guide).
+
+**Not covered:**
+
+- **Ontario CSDs outside a CMA/CA** (~400 smaller municipalities) — not pulled; same scope as
+  the rental mart's default.
+- **Canada and other provinces** — Canada was dropped because CMHC's national "All Areas"
+  series doesn't reconcile with Ontario's (Ontario alone comes to 44–62% of it every year,
+  where roughly a third would be expected; it's also quarterly with a large Q1/Q3 vs Q2/Q4
+  swing). Other provinces are out of scope, mirroring the rental mart. Their raw data may
+  sit in `data/clean/Scss/`; `build_dmt_scss.py`'s `_geography_universe()` filters it out.
 
 ---
 
 ## Layered design
 
-Same two-layer design as the rental mart:
+Same two layers as the rental mart:
 
 1. **Star core** — long fact + small dimension tables.
 2. **Materialized metric tables** — denormalized `{metric}_by_{dimension}` projections.
@@ -79,15 +81,15 @@ One row per (metric, geography, period, dimension, category) cell.
 |---|---|---|
 | `metric_id` | SMALLINT | FK → `metrics` |
 | `geo_id` | VARCHAR | FK → `geographies` |
-| `period` | DATE | Start-of-month date — Scss is a monthly series |
+| `period` | DATE | First day of the period: the month for monthly areas, the quarter's first month for quarterly areas (Q1 → Jan 1) |
 | `dimension` | VARCHAR | `'Dwelling Type'` or `'Intended Market'` |
 | `category` | VARCHAR | Value within the dimension, e.g. `'Apartment'`, `'Rental'` |
-| `value` | DOUBLE | NULL when `is_suppressed` is TRUE |
-| `reliability` | VARCHAR | `'a'`–`'d'`, `'n/a'` when the table carries no rating, NULL only when suppressed |
-| `is_suppressed` | BOOLEAN | TRUE when CMHC withheld for confidentiality. Rare here — Scss is administrative permit/completion data, not a sampled survey, so most missing cells are true zeros, not suppression. See "Column conventions" |
-| `is_canonical` | BOOLEAN | TRUE for exactly one row per `(metric_id, geo_id, period, dimension, category)`. **Filter `WHERE is_canonical` before any SUM/COUNT** |
+| `value` | DOUBLE | NULL when `is_suppressed` |
+| `reliability` | VARCHAR | Scss tables carry no reliability rating, so `'n/a'` on every non-suppressed row; NULL only when suppressed |
+| `is_suppressed` | BOOLEAN | TRUE where CMHC published `**`. Confined to the two per-unit metrics — see "Column conventions" |
+| `is_canonical` | BOOLEAN | Kept for parity with the rental mart. Each cell has exactly one source table, so this is TRUE on every row; `WHERE is_canonical` is harmless |
 | `source_survey` | VARCHAR | Always `'Scss'` |
-| `table_id` | VARCHAR | CMHC coordinate, e.g. `'1.2.1'` |
+| `table_id` | VARCHAR | HMIP coordinate, e.g. `'1.2.1'` |
 | `updated_at` | TIMESTAMP WITH TIME ZONE | mtime of the source parquet |
 
 ### `metrics`
@@ -96,42 +98,46 @@ One row per (metric, geography, period, dimension, category) cell.
 |---|---|---|
 | `metric_id` | BIGINT | PK |
 | `metric_name` | VARCHAR | `'Starts'`, `'Completions'`, … |
-| `market` | VARCHAR | `'Construction'` (Starts/Completions/Under Construction/Length of Construction) or `'Absorption'` (Absorbed Units/Share Absorbed at Completion/Unabsorbed Inventory) |
+| `market` | VARCHAR | `'Construction'` (Starts, Completions, Under Construction, Length of Construction) or `'Absorption'` (Absorbed Units, Share Absorbed at Completion, Unabsorbed Inventory) |
 | `source_survey` | VARCHAR | Always `'Scss'` |
 | `unit` | VARCHAR | `'units'`, `'months'`, `'%'` |
-| `description` | VARCHAR | One-line definition |
-| `source_table_ids` | VARCHAR | Comma-separated HMIP table_ids feeding this metric |
+| `description` | VARCHAR | One-line label |
+| `source_table_ids` | VARCHAR | HMIP table_ids feeding this metric |
 
 ### `geographies`
 
 | column | type | notes |
 |---|---|---|
-| `geo_id` | VARCHAR | PK — `'CA'` (Canada), `'PR:<code>'` (province, StatCan 2-digit code), `'CMA:<uid>'`, or `'CSD:<uid>'` |
-| `geo_name` | VARCHAR | Display name, hyphen-normalized (see `cmhc.geographies.normalize_name`) |
-| `geo_level` | VARCHAR | `'Canada'`, `'Province'`, `'CMA'`, `'CSD'` |
-| `province` | VARCHAR | The geo's own name for Province rows; `'Ontario'` for CMA/CSD rows; NULL for Canada |
-| `cma` | VARCHAR | Parent CMA for CSD rows; own name for CMA rows; NULL otherwise |
-| `csduid` | VARCHAR | StatCan CSDUID for CSD rows; NULL otherwise |
-| `cma_uid` | VARCHAR | StatCan CMA UID for CMA rows + CSD rows with a CMA parent |
-| `has_data` | BOOLEAN | FALSE for placeholder CMA-member CSDs CMHC publishes nothing for |
+| `geo_id` | VARCHAR | PK — `'PR:35'` (Ontario), `'CMA:<uid>'`, or `'CSD:<csduid>'` |
+| `geo_name` | VARCHAR | Display name, hyphen-normalized (see `cmhc.geographies.normalize_name`). CSDs carry their type: `'Ottawa (CV)'`, `'Barrie (CY)'` |
+| `geo_level` | VARCHAR | `'Province'`, `'CMA'` or `'CSD'` |
+| `province` | VARCHAR | Always `'Ontario'` |
+| `cma` | VARCHAR | Own name for CMA rows; parent CMA for CSD rows; NULL for the province |
+| `csduid` | VARCHAR | StatCan CSDUID for CSD rows |
+| `cma_uid` | VARCHAR | StatCan CMA UID for CMA rows and CSD rows |
+| `has_data` | BOOLEAN | FALSE would mark a CMA-member CSD CMHC publishes nothing for; all 167 have data today |
 
 ### `dimension_values`
 
-Sort-order lookup for `(dimension, category)` — see "Column conventions" for the actual
-casing (it differs from the catalogue's filter-list casing).
+Sort order for `(dimension, category)` — `ORDER BY sort_order` gives Single → Semi-Detached →
+Row → Apartment → All, and Homeowner → Rental → Condo → Co-Op → Unknown → All.
 
 ### `_meta`
 
-Single-row build provenance: `built_at_utc`, `source_parquet_newest`, `portal_commit`,
-`n_observations`, `n_canonical`, `n_suppressed`, `n_canada`, `n_province`, `n_cma`,
-`n_csd_with_data`, `n_csd_no_data`, `coverage_summary`.
+Single-row provenance: `built_at_utc`, `source_parquet_newest`, `portal_commit`,
+`n_observations`, `n_canonical`, `n_suppressed`, `n_province`, `n_cma`, `n_csd_with_data`,
+`n_csd_no_data`, `coverage_summary`. `portal_commit` is `git describe --always --dirty`: a
+`-dirty` suffix means the build ran on uncommitted code, so the named commit isn't the exact
+code that built it. (Builds before 2026-10-02 recorded plain HEAD without that check.)
 
 ---
 
 ## Materialized metric tables
 
-One table per (metric, dimension) that has data — up to 12 (two dimensions × 5 series,
-plus 2 Dwelling-Type-only series). Common shape:
+Twelve: `starts_`, `completions_`, `under_construction_`, `length_of_construction_` and
+`absorbed_units_` × `by_dwelling_type` / `by_intended_market`, plus
+`share_absorbed_at_completion_by_dwelling_type` and `unabsorbed_inventory_by_dwelling_type`.
+Common shape:
 
 | column | type |
 |---|---|
@@ -139,104 +145,139 @@ plus 2 Dwelling-Type-only series). Common shape:
 | `period`, `period_year` | DATE, SMALLINT |
 | `dwelling_type` or `intended_market` | VARCHAR |
 | `sort_order` | SMALLINT |
-| `n_starts` / `n_completions` / `avg_months` / etc. | DOUBLE (renamed per metric) |
+| `n_starts` / `n_completions` / `n_under_construction` / `avg_months` / `n_absorbed` / `pct_absorbed_at_completion` / `n_unabsorbed` | DOUBLE |
 | `reliability`, `is_suppressed` | VARCHAR, BOOLEAN |
 | `source_survey`, `table_id`, `updated_at` | VARCHAR, VARCHAR, TIMESTAMP |
-
-Already deduplicated to canonical rows — SUM/COUNT/AVG are safe without a window function.
-Authoritative table list: `SHOW TABLES` + `SELECT * FROM metrics`.
 
 ---
 
 ## Column conventions
 
-Mostly identical to the rental mart's — read [DATAMART.md "Column conventions"](DATAMART.md#column-conventions)
-for the full treatment of suppression, reliability, duplicate publication paths, and
-geography normalization. What's different here:
+See [DATAMART.md "Column conventions"](DATAMART.md#column-conventions) for the shared
+treatment of suppression, reliability and name normalization. Specific to this mart:
 
-**Zeros aren't suppression.** Scss is administrative data (building permits / completion
-inspections), not a sampled survey. A small CSD with no construction that month gets a
-true `value = 0` row, not a withheld cell. `is_suppressed = TRUE` should be rare in this
-mart; it's kept for schema parity with the rental mart and in case CMHC does withhold a
-handful of small-area cells.
+**Suppression is confined to the two per-unit metrics.** CMHC publishes `**` (→
+`is_suppressed`) only in Length of Construction and Share Absorbed at Completion, where a
+small number of completions makes the average unreliable:
 
-**Category casing differs from the catalogue's filter list.** `cmhc.catalogue.DWELLING_TYPES`
-and `INTENDED_MARKETS` are the *request* filter values; HMIP's *response* uses different
-casing for two of them — `'Semi-Detached'` (not `'Semi-detached'`) and `'Co-Op'` (not
-`'Co-op'`) — plus an `'Unknown'` Intended Market category the filter list doesn't mention
-at all. `dimension_values` and the materialized tables use the response casing (verified
-live against Ottawa CMA and Ontario province data, 2026-10-02).
+| | Province | CMA | CSD |
+|---|---|---|---|
+| Length of Construction | 8% | 44% | 60% |
+| Share Absorbed at Completion | <1% | 53% | 63% |
 
-**Duplicate publication paths, Scss-flavored.** The same cell can arrive via a geo's own
-`Historical Time Periods` query *and* via a listing table incidentally pulled alongside
-its parent or sibling — Canada's `Centres` breakdown echoes each CMA's latest month;
-Ontario's `Centres` breakdown would do the same for each province's CMAs; a CMA-member
-CSD's `Census Subdivision` breakdown echoes its sibling CSDs' latest month. `is_canonical`
-prefers the geo's own `Historical Time Periods` row, same tie-break as the rental mart.
+The five count series — Starts, Completions, Under Construction, Absorbed Units, Unabsorbed
+Inventory — are never `**`. About 14% of all rows are suppressed; query `_meta.n_suppressed`
+for the live figure.
 
-**No `Summary Statistics`-style exclusion needed**, but the Canada-level population-bucket
-variants are excluded for an analogous reason — see "Known limits" below.
+**2023–24 gap in smaller centres — some zeros aren't real.** Completions drop to 0 for all of
+2023 and 2024 in 20 CMAs — 17 of the 20 quarterly ones plus three monthly CAs (Kawartha Lakes,
+North Bay, Sarnia) — and 55 CSDs, all of which had completions before and after. The other
+three quarterly CMAs show the same hole a little differently (Owen Sound and Tillsonburg: near
+zero in 2023, zero in 2024; Stratford: zero 2024–2025). It's a collection gap, not an absence of building, and it carries into the
+series derived from completions: Absorbed Units ~0, Length of Construction and Share Absorbed
+fully suppressed, and **Under Construction inflated**, since nothing is drawn off the stock
+(five small centres combined: 13,700 in 2022 → 31,470 in 2024 → 23,109 in 2025). Starts are
+unaffected, as is the Ontario province series. Outside this window a 0 in a count series is a
+true zero. The mart does not null these cells; exclude them yourself.
+
+**Quarterly areas and the province series.** The province row is CMHC's own Ontario series,
+not the sum of the CMA rows. Recently it's built like this: in 2026 it equals the sum of the
+23 *monthly* CMAs exactly in every month except quarter-ends, and the quarterly areas (plus
+smaller areas outside any CMA) are booked in each quarter's **last** month. The mart dates a
+quarterly area's row at the quarter's **first** month, so summing all 43 CMAs by month runs
+high in Jan/Apr and low in Mar/Jun relative to Ontario — Jan 2026 starts: CMAs 5,676 vs
+Ontario 4,267, the gap being exactly the quarterly areas' Q1 total of 1,409. Further back the
+monthly CMAs never match the province exactly (0 of 240 non-quarter-end months before 2020),
+so don't assume that construction holds historically. Compare on quarters or years; annually
+the CMAs sum to 87–98% of Ontario.
+
+**CSDs sum to their CMA — mostly, and better recently.** Summing a CMA's CSDs reproduces the
+CMA figure exactly in 98% of 2020s months, but only 64% of 1990s months; where they differ,
+the CSDs sum *low* (over the full series: Midland 61%, Hawkesbury 71%, Hamilton 82%). The CSD
+list is 2021-census vintage, so this fits Ontario's 1998–2003 municipal amalgamations and CMA
+boundary growth. Since 2021 only four CMAs are off — Greater Sudbury, Brockville, Midland,
+Hawkesbury (which extends into Quebec, outside any Ontario CSD list). Unconfirmed. Use the
+CMA row for CMA totals.
+
+**Dimension totals agree.** For every (metric, geography, period) that has both cuts, the
+Dwelling Type `'All'` equals the Intended Market `'All'`. The build fails if they don't —
+see "Validation".
+
+---
+
+## Validation
+
+The first build of this mart was wrong for every province/CMA/CSD figure: HMIP honours only
+the first value of a repeated filter, so Dwelling Type tables came back Homeowner-only and
+Intended Market tables Single-only. That build was committed in `967b029`; its
+`_meta.portal_commit` reads `81d62f1`, the parent it was built on. Fixed in
+`catalogue.SCSS_FILTERS_BY_DIMENSION`; write-up in [DATA_DISCOVERY.md](DATA_DISCOVERY.md)
+2026-10-02.
+
+| Check | Result |
+|---|---|
+| Build-time: Dwelling Type `'All'` == Intended Market `'All'` in every cell with both | Passes (under the bug, Toronto Jul 2023 starts were 977 vs 472; now 5,200 vs 5,200) |
+| Ottawa Aug 2026 starts vs a live HMIP query with no filters | CMA 1,235 total / 841 apartments; Ottawa (CV) 1,140 / 810 — match |
+| Ontario apartment starts vs StatCan | 2022: 50,803; 2024: 45,936. StatCan 34-10-0135 (all areas): 51,055 / 46,096 (99.5% / 99.7%). 34-10-0154 (centres 10,000+): 48,837 / 44,267. StatCan figures as reported by the external review, not fetched here |
+| Share Absorbed at Completion | Real values (was 100% null from a `%`-parsing bug in `tidy`) |
+
+Not run in this repo's build: a CMA-by-CMA, month-by-month comparison against StatCan
+34-10-0154.
 
 ---
 
 ## Example queries
 
 ```sql
--- 1. Ottawa's most recent Starts, by dwelling type
+-- 1. Ottawa's most recent month, by dwelling type
 SELECT dwelling_type, n_starts
 FROM   starts_by_dwelling_type
 WHERE  geo_name = 'Ottawa'
   AND  period   = (SELECT max(period) FROM starts_by_dwelling_type WHERE geo_name = 'Ottawa')
 ORDER BY sort_order;
 
--- 2. Ontario CMAs ranked by latest total Starts
-SELECT geo_name, period, n_starts
+-- 2. Ontario CMAs ranked by 2025 starts (annual totals are safe for quarterly areas)
+SELECT geo_name, sum(n_starts) AS starts_2025
 FROM   starts_by_dwelling_type
-WHERE  geo_level     = 'CMA'
-  AND  dwelling_type = 'All'
-  AND  period_year    = 2026
-ORDER BY period DESC, n_starts DESC;
+WHERE  geo_level = 'CMA' AND dwelling_type = 'All' AND period_year = 2025
+GROUP BY geo_name
+ORDER BY starts_2025 DESC;
 
--- 3. Canada vs. Ontario starts trend
-SELECT geo_name, period, n_starts
-FROM   starts_by_dwelling_type
-WHERE  geo_name in ('Canada', 'Ontario') AND dwelling_type = 'All'
-ORDER BY geo_name, period;
+-- 3. Rental share of starts, Toronto, by year
+SELECT r.period_year,
+       sum(r.n_starts)                                     AS rental_starts,
+       sum(t.n_starts)                                     AS total_starts,
+       round(100.0 * sum(r.n_starts) / sum(t.n_starts), 1) AS pct_rental
+FROM   starts_by_intended_market r
+JOIN   starts_by_intended_market t
+  ON   t.geo_name = r.geo_name AND t.period = r.period AND t.intended_market = 'All'
+WHERE  r.geo_name = 'Toronto' AND r.intended_market = 'Rental'
+GROUP BY r.period_year
+ORDER BY r.period_year;
 
--- 4. Rental-intended starts share, Toronto
-SELECT period,
-       rental.n_starts                              AS rental_starts,
-       total.n_starts                               AS total_starts,
-       round(100.0 * rental.n_starts / total.n_starts, 1) AS pct_rental
-FROM       starts_by_intended_market rental
-JOIN       starts_by_dwelling_type   total
-       ON  total.geo_name = rental.geo_name AND total.period = rental.period
-WHERE  rental.geo_name         = 'Toronto'
-  AND  rental.intended_market  = 'Rental'
-  AND  total.dwelling_type     = 'All'
-ORDER BY period;
-
--- 5. Absorption pressure: unabsorbed inventory trend for a CMA
+-- 4. Unsold inventory trend for a CMA
 SELECT period, n_unabsorbed
 FROM   unabsorbed_inventory_by_dwelling_type
 WHERE  geo_name = 'Hamilton' AND dwelling_type = 'All'
 ORDER BY period;
 
--- 6. Sum across CMAs from the star -- WHERE is_canonical required
-SELECT o.period, round(sum(o.value)) AS total_ontario_cma_starts
-FROM   scss_observations o
-JOIN   metrics      m USING (metric_id)
-JOIN   geographies  g USING (geo_id)
-WHERE  m.metric_name = 'Starts'
-  AND  o.dimension   = 'Dwelling Type'
-  AND  o.category    = 'All'
-  AND  g.geo_level   = 'CMA'
-  AND  o.is_canonical
-GROUP BY o.period
-ORDER BY o.period;
+-- 5. Construction pipeline, Ontario, annual
+SELECT s.period_year, sum(s.n_starts) AS starts, sum(c.n_completions) AS completions
+FROM   starts_by_dwelling_type s
+JOIN   completions_by_dwelling_type c
+  ON   c.geo_name = s.geo_name AND c.period = s.period AND c.dwelling_type = s.dwelling_type
+WHERE  s.geo_name = 'Ontario' AND s.dwelling_type = 'All'
+GROUP BY 1 ORDER BY 1;
+
+-- 6. Municipalities within a CMA, 2025 starts
+SELECT geo_name, sum(n_starts) AS starts_2025
+FROM   starts_by_dwelling_type
+WHERE  geo_level = 'CSD' AND cma = 'Toronto' AND dwelling_type = 'All' AND period_year = 2025
+GROUP BY geo_name
+ORDER BY starts_2025 DESC;
 
 -- 7. Browse the metric catalogue
-SELECT metric_name, market, unit, description FROM metrics ORDER BY market, metric_name;
+SELECT metric_name, market, unit, source_table_ids FROM metrics ORDER BY market, metric_name;
 
 -- 8. Coverage + provenance
 SELECT * FROM _meta;
@@ -246,23 +287,16 @@ SELECT * FROM _meta;
 
 ## What's NOT in the file
 
-- **Other surveys.** Rms, Srms, Census, Seniors, Core Housing Need — see the rental mart
-  for Rms/Srms; the rest would warrant their own mart.
-- **CMAs/CSDs outside Ontario.** See "Scope" above.
-- **Neighbourhoods, Survey Zones, Census Tracts.** Scss publishes these breakdowns for
-  Ontario CMAs, but they're pulled only incidentally (alongside a CMA-member CSD query)
-  and dropped at build time — same `geo_level` gap as the rental mart's item #14.
-- **Canada-level population-threshold buckets.** CMHC's Historical Time Periods tables
-  for Starts/Completions/Under Construction come in four Canada-level cuts: the true
-  national total (`All`), and three narrower cuts restricted to centres above a
-  population threshold (`10k`, `50k`) or Census Metro areas only (`Metro`). This mart
-  keeps only `All` — mixing a different cut into the same `(geo, period, dimension,
-  category)` cell as the national total would silently corrupt it, not deduplicate it.
-  Query HMIP directly (table_ids `5.6.2`/`1.2.1.5`/`1.2.1.4` for Starts, equivalent IDs
-  for Completions/Under Construction via `scripts/probe_table.py`) if you need a
-  population-bucket cut.
-- **Geographic boundary polygons, census-vintage harmonization, forecasts.** Same stance
-  as the rental mart — see [DATAMART.md](DATAMART.md).
+- **Ontario CSDs outside a CMA/CA**, **Canada and other provinces** — see "Scope".
+- **Snapshot listing tables** (HMIP's Provinces / Centres / Census Subdivision / Survey Zone /
+  Neighbourhood / Census Tract breakdowns). They add only the latest period for geographies
+  the mart already has, and the Centres listing measures a different universe ("CMAs, CAs
+  and other municipalities with at least 10,000 people": Ontario Aug 2026 starts 3,882, vs
+  3,562 in the province series) under the same category names.
+- **Other surveys** — Rms/Srms are in the rental mart; Census, Seniors, Core Housing Need
+  would warrant their own.
+- **Boundary polygons, census-vintage harmonization, forecasts** — same stance as the rental
+  mart.
 
 ---
 
@@ -272,68 +306,43 @@ SELECT * FROM _meta;
 uv run python scripts/build_dmt_scss.py
 ```
 
-Reads `data/clean/Scss/*.parquet`. Writes `data/marts/cmhc_scss.duckdb`. Idempotent —
-no HMIP traffic.
+Reads `data/clean/Scss/*.parquet`, writes `data/marts/cmhc_scss.duckdb`. Idempotent, no
+HMIP traffic. Fails loudly if the dimension-total check doesn't hold. For `_meta.portal_commit`
+to name the exact code, commit the code first, then rebuild and commit the `.duckdb`.
 
-Full refresh sequence (Scss is a **monthly** CMHC release, unlike Rms's annual cadence —
-run this roughly monthly, not annually):
+Scss is a **monthly** CMHC release (quarterly areas update every third month). Refresh
+sequence:
 
 ```bash
-# 1. Pull fresh CSVs from HMIP (idempotent -- only fetches what's missing/expired)
-uv run python scripts/pull_canada_and_provinces.py --surveys Scss
-uv run python scripts/pull_cmas.py            --province Ontario --surveys Scss
-uv run python scripts/pull_csds.py            --surveys Scss
+# 1. Pull (idempotent -- skips (table, geo) combos already on disk)
+uv run python scripts/pull_canada_and_provinces.py --surveys Scss   # Ontario row (also fetches Canada + other provinces)
+uv run python scripts/pull_cmas.py --province Ontario --surveys Scss
+uv run python scripts/pull_csds.py --surveys Scss                   # ~10,000 requests, ~1h+
 
-# 2. Rebuild parquet (mtimes here populate per-row `updated_at`)
+# 2. Rebuild parquet, then the mart
 uv run python scripts/build_parquet.py
-
-# 3. Rebuild mart
 uv run python scripts/build_dmt_scss.py
 ```
 
-Add `--refresh-empty-days 0` to any pull step to re-attempt (table, geo) combos that
-previously came back empty — useful right after a catalogue or `tidy()` fix, same as the
-rental mart's refresh story. Run `scripts/compact_mart.py` before committing the `.duckdb`
-file if you've rebuilt it in place rather than from scratch (this build script always
-deletes and recreates the file, so compaction normally isn't needed here — it matters
-more for scripts that mutate an existing mart, like `backfill_province_timeseries.py`
-does for the rental mart).
+`pull_csds.py` also fetches 48 sub-area listing tables per CSD that the mart doesn't use.
+The 2026-10-02 CSD pull skipped them via `bulk_pull(..., exclude_tables=...)` — 2,016 requests,
+30 min — but `pull_csds.py` has no flag for that yet.
+
+Pulls skip anything already on disk, so a monthly refresh needs `--refresh-empty-days 0`
+for empties, and an existing CSV must be deleted before its table is re-fetched (needed
+after any catalogue filter change — the 2026-10-02 fix required moving the old raw data
+aside). Expect 12 errors on any CSD pull: one row of `csds_ontario_cma_members.csv` has a
+blank name and HMIP 500s on it (DATA_DISCOVERY.md 2026-10-02).
 
 ---
 
 ## Known limits
 
-- **Canada's national total is quarterly, not monthly, and Dwelling-Type only.** The
-  only Canada-level series this mart carries (Starts, Completions) comes from CMHC's
-  "Historical ... by Dwelling Type (All Areas)" tables (`5.7.2`, `5.11.2`), which publish
-  quarterly history — every province/CMA/CSD row in this mart, and every Intended Market
-  row at any level, is monthly. `period` for a Canada row lands on the first month of its
-  quarter (e.g. `2026-04-01` for Q2 2026); don't assume it has monthly siblings, and don't
-  sum it alongside monthly rows without converting one side first. (Their raw category
-  label is also `'Total'`, not `'All'` like everywhere else — normalized to `'All'` at
-  build time; see `_normalize_canada_total_category` in `build_dmt_scss.py` if you need
-  the detail.) There is no Canada-level Intended Market series at all — CMHC's catalogue
-  doesn't define one.
-- **Canada's quarterly total has a large, consistent Q1/Q3-vs-Q2/Q4 sawtooth** —
-  e.g. 2026 Starts: Q1 51,211, Q2 11,108; 2025: Q1 47,309, Q2 13,705, Q3 70,446, Q4
-  10,494. Verified byte-for-byte against `data/raw/Scss/5.7.2/Canada.csv` — this is
-  CMHC's own published figure, not a parsing bug. The pattern repeats for every year in
-  the series, which smells like a methodology artifact (plausibly: smaller/rural centres
-  outside CMHC's monthly urban survey get added in bulk on a semi-annual cycle) rather
-  than real seasonal construction activity. **Don't use this series for a headline
-  "Canada starts this quarter" claim without cross-checking CMHC's official release** —
-  it isn't independently confirmed here, only confirmed to match our own archive.
-- **Under Construction has no Canada-level total.** CMHC's catalogue defines it only as
-  the three population-threshold buckets (`10k`, `50k`, `Metro`), never `All`. This mart
-  has no Canada row for this metric as a result — see "What's NOT in the file".
-- **Length of Construction, Absorbed Units, Share Absorbed at Completion, Unabsorbed
-  Inventory have no Canada-level total at all.** CMHC's catalogue (ported from the
-  upstream R package) defines Canada-level Historical Time Periods tables only for
-  Starts/Completions/Under Construction. These four series start at the province level.
-- **CSD-level coverage will be uneven,** the same way the rental mart's CSD level is —
-  small townships may have had zero recorded construction activity for long stretches,
-  which is a true zero, not a gap, but still means a sparse-looking series. Check
-  `has_data` on the `geographies` row before concluding a CSD has nothing.
-- **The mart is a snapshot.** Rebuild on a cadence matching your staleness tolerance;
-  Scss publishes monthly, so a month-old mart is already behind.
-- **The HMIP catalogue drifts.** Same caveat as the rental mart — see `DATA_DISCOVERY.md`.
+- **2023–24 small-centre gap** — Completions, Absorbed Units, the two per-unit metrics, and
+  Under Construction are unusable for ~80 smaller geographies in 2023–24. See "Column
+  conventions".
+- **Quarterly areas** don't line up with monthly ones month by month, and **CSDs under-sum
+  their CMA in older years** — see "Column conventions".
+- **The mart is a snapshot.** Scss publishes monthly, so a month-old mart is already behind.
+- **The HMIP catalogue drifts.** See [DATA_DISCOVERY.md](DATA_DISCOVERY.md) — this mart has
+  already been bitten twice (the filter bug and the `%` parse bug).

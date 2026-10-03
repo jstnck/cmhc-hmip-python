@@ -142,9 +142,10 @@ def _parse_number(s: str) -> float | None:
     s = s.strip()
     if s in NULL_TOKENS:
         return None
-    # CMHC formats numbers with embedded commas: "1,234.5"
+    # CMHC formats numbers with embedded commas ("1,234.5") and some Scss
+    # percentage tables with a trailing " %" ("93.2 %", table 1.2.6).
     try:
-        return float(s.replace(",", ""))
+        return float(s.replace(",", "").removesuffix("%").strip())
     except ValueError:
         return None
 

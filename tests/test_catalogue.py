@@ -75,6 +75,23 @@ def test_share_absorbed_only_has_dwelling_type():
     assert dimensions == {"Dwelling Type"}
 
 
+def test_scss_pins_the_other_dimension_to_all():
+    """Regression for 2026-10-02 finding: HMIP honours only the first value of a
+    repeated filter key. Sending the full Intended Market list on a Dwelling Type
+    table returned Homeowner-only data (Ottawa Aug 2026 starts: 366 vs a true
+    1,235); the full Dwelling Type list on an Intended Market table returned
+    Single-only. Each SCSS table must pin the dimension it does NOT break out to
+    exactly ["All"], and never filter its own dimension.
+    """
+    other = {"Dwelling Type": "dimension-18", "Intended Market": "dimension-1"}
+    own = {"Dwelling Type": "dimension-1", "Intended Market": "dimension-18"}
+    for t in find(survey="Scss"):
+        assert t.filters == {other[t.dimension]: ["All"]}, (
+            f"table_id={t.table_id} dimension={t.dimension!r} filters={t.filters}"
+        )
+        assert own[t.dimension] not in t.filters
+
+
 def test_no_stale_bedroom_filter_on_non_bedroom_dimensions():
     """Regression for 2026-05-23 finding: the R catalogue applied
     `bedroom_count_type_desc_en` to every RMS Vacancy Rate row regardless of

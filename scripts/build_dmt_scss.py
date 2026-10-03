@@ -1,6 +1,6 @@
 """Build the Starts/Completions/Under Construction (Scss) data mart.
 
-Reads Scss parquets from data/clean/, tags geo_level (Canada/Province/CMA/CSD),
+Reads Scss parquets from data/clean/, tags geo_level (Province/CMA/CSD),
 and writes data/marts/cmhc_scss.duckdb containing:
   - scss_observations (long fact)
   - metrics, geographies, dimension_values (dim lookups)
@@ -31,28 +31,6 @@ from cmhc.geographies import PROVINCES, normalize_name
 
 OUT_PATH = PROJECT_ROOT / "data" / "marts" / "cmhc_scss.duckdb"
 
-# Canada-level Historical Time Periods tables come in population-threshold
-# variants (10k+ centres, 50k+ centres, Census Metro areas only) alongside the
-# true national total ("All"). Only "All" represents an actual Canada-wide
-# figure; the others are a different cut, not a duplicate of the same cell, so
-# mixing them into one canonical row per (metric, geo, period, dimension,
-# category) would silently discard real data. We exclude them from the mart
-# rather than fake a "Canada" row that isn't CMHC's "Canada" row. Under
-# Construction has no "All" variant at all (CMHC publishes it only as 10k/50k/
-# Metro buckets) -- see docs/DATAMART_SCSS.md "Known limits".
-_EXCLUDED_CANADA_BUCKETS = {"10k", "50k", "Metro"}
-
-# Map catalogue Breakdown labels to the analyst-facing geo_level vocabulary.
-# Default/All geo_filter Historical Time Periods tables return the geography's
-# own series; Provinces/Centres/Census Subdivision are snapshot *listings* of
-# the geo's children, queried incidentally while pulling the parent geo and
-# deduplicated away by is_canonical (see _add_is_canonical).
-_BREAKDOWN_TO_GEO_LEVEL = {
-    "Provinces": "Province",
-    "Centres": "CMA",
-    "Census Subdivision": "CSD",
-}
-
 # (series, metric_name, market_group, unit). market_group mirrors the rental
 # mart's Primary/Secondary split: Construction = activity in progress,
 # Absorption = what happens to completed units.
@@ -70,11 +48,28 @@ _METRICS = [
 def _portal_commit() -> str:
     try:
         return subprocess.run(
-            ["git", "rev-parse", "--short", "HEAD"],
+            # --dirty: a build from uncommitted code must not claim HEAD built it.
+            ["git", "describe", "--always", "--dirty"],
             cwd=PROJECT_ROOT, capture_output=True, text=True, check=True,
         ).stdout.strip()
     except Exception:
         return "unknown"
+
+
+def _is_mart_table(t) -> bool:
+    """Each geography's own monthly series only: Historical Time Periods tables
+    with geo_filter "Default".
+
+    Excluded, both HMIP traps (DATA_DISCOVERY.md 2026-10-02):
+    - Snapshot *listing* tables (Provinces/Centres/Census Subdivision/... breakdowns).
+      They add only the latest month for geos we query directly, and the Centres
+      listing measures a different universe -- "CMAs, CAs and other municipalities
+      of 10,000+" (Ontario Aug 2026 starts: 3,882) vs the province series, which is
+      the sum of Ontario's CMAs + CAs (3,562). Same category names, different number.
+    - All/10k/50k/Metro geo_filter tables: Canada-only aggregates; the "All Areas"
+      total doesn't reconcile with Ontario's, so the mart has no Canada level.
+    """
+    return t.survey == "Scss" and t.breakdown == "Historical Time Periods" and t.geo_filter == "Default"
 
 
 def _build_metric_lookup() -> tuple[pl.DataFrame, dict[str, int]]:
@@ -96,10 +91,8 @@ def _build_metric_lookup() -> tuple[pl.DataFrame, dict[str, int]]:
 
     table_ids_per_metric: dict[int, set[str]] = {i: set() for i in range(1, len(_METRICS) + 1)}
     for t in CATALOGUE:
-        if t.survey != "Scss":
-            continue
         mid = by_series.get(t.series)
-        if mid is not None and t.geo_filter not in _EXCLUDED_CANADA_BUCKETS:
+        if mid is not None and _is_mart_table(t):
             table_ids_per_metric[mid].add(t.table_id)
     metrics_df = metrics_df.with_columns(
         pl.col("metric_id").map_elements(
@@ -111,17 +104,12 @@ def _build_metric_lookup() -> tuple[pl.DataFrame, dict[str, int]]:
 
 
 def _table_id_to_metric_dimension() -> tuple[dict[str, tuple[int, str | None]], pl.DataFrame]:
-    """Build {table_id: (metric_id, dimension)} from the catalogue.
-
-    Excludes the Canada population-threshold bucket variants (see
-    _EXCLUDED_CANADA_BUCKETS) -- those table_ids are simply never mapped, so
-    rows fetched for them get dropped at _attach_metric_id, same mechanism
-    the rental mart uses to drop Summary Statistics (2.1.31).
-    """
+    """Build {table_id: (metric_id, dimension)} for the tables _is_mart_table
+    admits. Rows from any other table_id drop at _attach_metric_id."""
     metrics_df, by_series = _build_metric_lookup()
     out: dict[str, tuple[int, str | None]] = {}
     for t in CATALOGUE:
-        if t.survey != "Scss" or t.geo_filter in _EXCLUDED_CANADA_BUCKETS:
+        if not _is_mart_table(t):
             continue
         mid = by_series.get(t.series)
         if mid is None:
@@ -133,14 +121,13 @@ def _table_id_to_metric_dimension() -> tuple[dict[str, tuple[int, str | None]], 
 def _geography_universe() -> tuple[set[str], set[str], set[str]]:
     """Return (province_labels, ontario_cma_labels, ontario_csd_labels).
 
-    CMA/CSD are Ontario-only, mirroring the rental mart and pull_cmas.py's
-    `--province Ontario` / pull_csds.py's CMA-member default -- the actual
-    scope this mart's data was pulled at. Canada is handled separately (a
-    single literal "Canada" match, no lookup needed).
+    Ontario-only, mirroring the rental mart. Canada and other provinces'
+    parquets may exist in the archive (pull_canada_and_provinces.py fetches
+    all of them) but are filtered out here.
     """
     data_dir = Path(__file__).parent.parent / "src" / "cmhc" / "data"
 
-    province_labels = set(PROVINCES.keys())
+    province_labels = {"Ontario"}
 
     cmas = pl.read_csv(data_dir / "cmas.csv")
     on_csd_cma = pl.read_csv(data_dir / "csds_ontario_cma_members.csv")
@@ -187,21 +174,17 @@ def _normalize_geo(df: pl.DataFrame) -> pl.DataFrame:
 def _assign_geo_level(df: pl.DataFrame, provinces: set[str], cmas: set[str], csds: set[str]) -> pl.DataFrame:
     """Tag each row with geo_level; drop rows that match none of our sets.
 
-    Rows that don't match are out-of-scope geographies incidentally returned
-    by a listing breakdown -- non-Ontario CMAs from the Canada-wide "Centres"
-    snapshot, or Survey Zones/Neighbourhoods/Census Tracts pulled alongside a
-    CMA-member CSD (HMIP doesn't let us ask for a CSD's own series without
-    also getting its parent CMA's sub-geographies). See DATAMART_SCSS.md
-    "What's NOT in the file".
+    Rows that don't match are out of scope: Canada and other provinces,
+    non-Ontario CMAs from the Canada-wide "Centres" snapshot, or Survey Zones/
+    Neighbourhoods/Census Tracts pulled alongside a CMA-member CSD. See
+    DATAMART_SCSS.md "What's NOT in the file".
     """
     return (
         df.with_columns(
             pl.col("geo_name").str.replace_all("/", "-").alias("_geo_name_norm")
         )
         .with_columns(
-            pl.when(pl.col("_geo_name_norm") == "Canada")
-              .then(pl.lit("Canada"))
-              .when(pl.col("_geo_name_norm").is_in(list(provinces)))
+            pl.when(pl.col("_geo_name_norm").is_in(list(provinces)))
               .then(pl.lit("Province"))
               .when(pl.col("_geo_name_norm").is_in(list(cmas)))
               .then(pl.lit("CMA"))
@@ -213,19 +196,6 @@ def _assign_geo_level(df: pl.DataFrame, provinces: set[str], cmas: set[str], csd
         .filter(pl.col("geo_level").is_not_null())
         .with_columns(pl.col("_geo_name_norm").alias("geo_name"))
         .drop("_geo_name_norm")
-    )
-
-
-def _normalize_canada_total_category(df: pl.DataFrame) -> pl.DataFrame:
-    """The Canada 'All centres' tables (5.7.2 Starts, 5.11.2 Completions) label
-    their Dwelling Type total 'Total', not 'All' like every other geography in
-    this mart. Normalize so `dwelling_type = 'All'` works uniformly -- verified
-    live against data/raw/Scss/5.7.2 and 5.11.2, 2026-10-02."""
-    return df.with_columns(
-        pl.when((pl.col("dimension") == "Dwelling Type") & (pl.col("category") == "Total"))
-          .then(pl.lit("All"))
-          .otherwise(pl.col("category"))
-          .alias("category")
     )
 
 
@@ -292,7 +262,6 @@ def _build_geographies_dim(fact: pl.DataFrame, lookups: dict, add_placeholders: 
         return cma_name_by_metcode.get(mc) if mc else None
 
     def _geo_id(level: str, name: str, csd: str | None, cma_uid: str | None) -> str:
-        if level == "Canada":   return "CA"
         if level == "Province": return f"PR:{province_code.get(name, name)}"
         if level == "CMA":      return f"CMA:{cma_uid}" if cma_uid else f"CMA:{name}"
         if level == "CSD":      return f"CSD:{csd}" if csd else f"CSD:{name}"
@@ -313,11 +282,9 @@ def _build_geographies_dim(fact: pl.DataFrame, lookups: dict, add_placeholders: 
         elif level == "CMA":
             cma, csd, cmau = name, None, cma_uid_by_name.get(name)
             province = "Ontario"
-        elif level == "Province":
+        else:  # Province
             cma = csd = cmau = None
             province = name
-        else:  # Canada
-            cma = csd = cmau = province = None
         rows.append({
             "geo_id":    _geo_id(level, name, csd, cmau),
             "geo_name":  name,
@@ -330,8 +297,10 @@ def _build_geographies_dim(fact: pl.DataFrame, lookups: dict, add_placeholders: 
         })
 
     placeholder_labels: list[str] = []
-    if add_placeholders:
-        in_fact = set(fact_geos.filter(pl.col("geo_level") == "CSD")["geo_name"].to_list())
+    in_fact = set(fact_geos.filter(pl.col("geo_level") == "CSD")["geo_name"].to_list())
+    # No CSD rows at all means the CSD level wasn't pulled, not that CMHC
+    # publishes nothing for 167 municipalities -- so no placeholders.
+    if add_placeholders and in_fact:
         for label in sorted(all_cma_member - in_fact):
             cma  = _cma_for_csd(label)
             csd  = csd_to_uid.get(label)
@@ -352,10 +321,9 @@ def _attach_geo_id(fact: pl.DataFrame, geos: pl.DataFrame) -> pl.DataFrame:
     )
 
 
-# Actual casing as published by HMIP (verified live against Ottawa CMA +
-# Ontario province CSVs, 2026-10-02) -- NOT the catalogue's filter-list
-# casing, which differs ("Semi-detached" in the filter vs "Semi-Detached" in
-# the response; "Co-op" in the filter vs "Co-Op" in the response).
+# Casing as HMIP's CSVs publish it ("Semi-Detached", "Co-Op"), verified live
+# 2026-10-02. Intended Market also carries an "Unknown" category that HMIP's
+# web filter UI doesn't list.
 _CATEGORY_ORDER: dict[str, list[str]] = {
     "Dwelling Type":   ["Single", "Semi-Detached", "Row", "Apartment", "All"],
     "Intended Market": ["Homeowner", "Rental", "Condo", "Co-Op", "Unknown", "All"],
@@ -391,11 +359,10 @@ def _apply_reliability_sentinel(fact: pl.DataFrame) -> pl.DataFrame:
 
 
 def _add_is_canonical(fact: pl.DataFrame, ts_table_ids: set[str]) -> pl.DataFrame:
-    """See build_dmt_rental.py's version -- identical logic. Here the
-    duplicate paths are a geo's own Historical Time Periods query vs. a
-    listing table incidentally returned while pulling its parent (Canada's
-    Centres listing duplicates a CMA's own series; a CMA-member CSD's Census
-    Subdivision listing duplicates a sibling CSD's own series)."""
+    """See build_dmt_rental.py's version -- identical logic. Kept for schema
+    parity with the rental mart: since _is_mart_table admits only each geo's
+    own time series, there's one path per cell and every row is canonical
+    unless the same CSV row was ingested twice."""
     key = ["metric_id", "geo_id", "period", "dimension", "category"]
     return (
         fact.with_columns(
@@ -404,6 +371,22 @@ def _add_is_canonical(fact: pl.DataFrame, ts_table_ids: set[str]) -> pl.DataFram
         .sort([*key, "_ts_rank", "table_id"])
         .with_columns((pl.int_range(pl.len()).over(key) == 0).alias("is_canonical"))
         .drop("_ts_rank")
+    )
+
+
+def _dimension_total_mismatches(fact: pl.DataFrame) -> pl.DataFrame:
+    """Canonical (metric, geo, period) cells where the Dwelling Type 'All' total
+    and the Intended Market 'All' total both exist but disagree. They describe the
+    same population, so any gap means one table was fetched with a filter that
+    narrowed it -- the 2026-10-02 bug made them differ by ~2x."""
+    key = ["metric_id", "geo_id", "period"]
+    totals = fact.filter(pl.col("is_canonical") & (pl.col("category") == "All") & pl.col("value").is_not_null())
+    dt = totals.filter(pl.col("dimension") == "Dwelling Type").select([*key, pl.col("value").alias("dwelling_type_all")])
+    im = totals.filter(pl.col("dimension") == "Intended Market").select([*key, pl.col("value").alias("intended_market_all")])
+    return (
+        dt.join(im, on=key, how="inner")
+          .filter((pl.col("dwelling_type_all") - pl.col("intended_market_all")).abs() > 0.05)
+          .sort(key)
     )
 
 
@@ -461,7 +444,7 @@ def main() -> None:
     print(f"  Catalogue: {len(_METRICS)} metrics, {len(table_id_map)} table_ids mapped")
 
     provinces, cmas, csds = _geography_universe()
-    print(f"  Geography universe: 13 provinces, {len(cmas)} Ontario CMA labels, {len(csds)} Ontario CSD labels")
+    print(f"  Geography universe: {len(provinces)} province labels, {len(cmas)} Ontario CMA labels, {len(csds)} Ontario CSD labels")
 
     raw = _load_parquets()
     print(f"  Loaded parquets: {len(raw):,} rows")
@@ -473,8 +456,6 @@ def main() -> None:
     fact = _attach_metric_id(fact, table_id_map)
     print(f"  After metric mapping: {len(fact):,} rows")
 
-    fact = _normalize_canada_total_category(fact)
-
     fact = fact.with_columns(
         (pl.col("value").is_null() & pl.col("reliability").is_null()).alias("is_suppressed")
     )
@@ -484,20 +465,28 @@ def main() -> None:
     geos_df, placeholders = _build_geographies_dim(fact, lookups, add_placeholders=True)
     fact = _attach_geo_id(fact, geos_df)
 
-    ts_table_ids = {tid for tid, _ in table_id_map.items()
-                    if any(t.table_id == tid and t.breakdown == "Historical Time Periods" for t in CATALOGUE)}
-    fact = _add_is_canonical(fact, ts_table_ids)
+    fact = _add_is_canonical(fact, set(table_id_map))
     n_canonical = int(fact["is_canonical"].sum())
     print(f"  Canonical rows: {n_canonical:,} of {len(fact):,} "
           f"({len(fact) - n_canonical:,} duplicate paths flagged non-canonical)")
 
-    n_canada   = int((geos_df["geo_level"] == "Canada").sum())
+    mismatches = _dimension_total_mismatches(fact)
+    if mismatches.height:
+        print(mismatches.head(20))
+        raise SystemExit(
+            f"  FAIL: {mismatches.height:,} (metric, geo, period) cells where the Dwelling Type "
+            f"'All' total disagrees with the Intended Market 'All' total. The two must be "
+            f"equal; a mismatch means a catalogue filter is narrowing one of them (see "
+            f"DATA_DISCOVERY.md 2026-10-02)."
+        )
+    print("  Dimension-total check: Dwelling Type 'All' == Intended Market 'All' everywhere both exist")
+
     n_province = int((geos_df["geo_level"] == "Province").sum())
     n_cma      = int((geos_df["geo_level"] == "CMA").sum())
     n_csd_with = int(((geos_df["geo_level"] == "CSD") & geos_df["has_data"]).sum())
     n_csd_without = int(((geos_df["geo_level"] == "CSD") & ~geos_df["has_data"]).sum())
     print(f"  Geographies: {len(geos_df)} unique "
-          f"({n_canada} Canada, {n_province} provinces, {n_cma} CMAs, "
+          f"({n_province} province, {n_cma} CMAs, "
           f"{n_csd_with} CSDs with data + {n_csd_without} CSD placeholders)")
 
     dim_vals_df = _build_dimension_values(fact)
@@ -511,13 +500,15 @@ def main() -> None:
     ])
 
     source_newest = max((f.stat().st_mtime for f in (CLEAN_DIR / "Scss").glob("*.parquet")), default=0)
+    csd_note = (
+        f"{n_csd_with} Ontario CSDs with data + {n_csd_without} CMA-member CSDs with no CMHC "
+        f"Scss publication (placeholder rows, no observations)"
+        if n_csd_with else "no CSD level (not pulled for this build)"
+    )
     coverage = (
-        f"Canada (national total where CMHC publishes one) + 13 provinces/territories + "
-        f"{n_cma} Ontario CMAs + {n_csd_with} Ontario CSDs with data + {n_csd_without} Ontario "
-        f"CMA-member CSDs with no CMHC Scss publication (placeholder rows, no observations). "
-        f"Series: Starts, Completions, Under Construction, Length of Construction, Absorbed "
-        f"Units, Share Absorbed at Completion, Unabsorbed Inventory. CMA/CSD scope is Ontario "
-        f"only; see DATAMART_SCSS.md for why."
+        f"Ontario province + {n_cma} Ontario CMAs; {csd_note}. Series: Starts, Completions, "
+        f"Under Construction, Length of Construction, Absorbed Units, Share Absorbed at "
+        f"Completion, Unabsorbed Inventory. See DATAMART_SCSS.md."
     )
     meta_df = pl.DataFrame([{
         "built_at_utc":          datetime.now(tz=timezone.utc),
@@ -526,7 +517,6 @@ def main() -> None:
         "n_observations":        len(obs_df),
         "n_canonical":           n_canonical,
         "n_suppressed":          int(obs_df["is_suppressed"].sum()),
-        "n_canada":              n_canada,
         "n_province":            n_province,
         "n_cma":                 n_cma,
         "n_csd_with_data":       n_csd_with,

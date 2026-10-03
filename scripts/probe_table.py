@@ -13,6 +13,11 @@ Usage:
 
 When the bare form works but the catalogue filters return empty, that's a stale
 filter — log it in docs/DATA_DISCOVERY.md, fix catalogue.py, re-pull.
+
+LIMITATION: outcomes are only ok / empty / http_NNN. A filter that *narrows*
+the result without emptying it reads as "works as-is" -- that's how the SCSS
+first-value-only filter bug (DATA_DISCOVERY.md 2026-10-02) got past this tool.
+If the byte counts differ between variants, compare the parsed values.
 """
 
 import argparse
