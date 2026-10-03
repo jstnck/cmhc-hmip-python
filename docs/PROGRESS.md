@@ -64,6 +64,7 @@ build_static_parquet.py  →  matrix engine (MatrixSpec + catalogue provenance, 
 | `build_boundaries.py` | One-shot: download Statistics Canada 2021 cartographic boundary files (CSD + CT), filter to Ontario, reproject to WGS84, topology-simplify via `topojson` package, write GeoJSON to `data/clean/boundaries_*.geojson`. |
 | `build_parquet.py` | Walk raw, tidy, concat by table_id, write parquet. Mtime-idempotent — full rebuild requires `rm -rf data/clean/` (needed when `tidy.py` schema changes). |
 | `build_dmt_rental.py` | Tidy parquet → single-file DuckDB data mart for Ontario rental (Rms + Srms), Province→CMA→CSD→CT. Star schema + materialized metric tables. ~38 MB output. See [DATAMART.md](DATAMART.md). |
+| `build_dmt_scss.py` | Same design applied to Scss (starts/completions/under construction + absorption series), Canada→Province→Ontario CMA→Ontario CSD. ~51 MB output. See [DATAMART_SCSS.md](DATAMART_SCSS.md). |
 | `example_queries.py` | DuckDB query demos against the cleaned parquet. |
 | `build_static_catalogue.py` | Discover static-data-table `.xlsx`/`.xls` assets on cmhc-schl.gc.ca. `--render` (Playwright, `scrape` group) captures JS-injected downloads. 128 of 136 pages have a captured asset. |
 | `download_static.py` | Fetch every catalogued static asset → `data/raw/static/{section}/`. Idempotent (skips existing unless `--force`). |
@@ -94,7 +95,7 @@ Raw zips cached at `data/raw/boundaries/` to avoid re-downloading (~50 MB). Buil
 
 ### Tests
 
-73 unit tests covering catalogue, geographies (incl. Ontario CSD + CT lookups), hmip, tidy (period parsing, snapshot CSV shape, subtitle period extraction, single-geo row preservation), validity (incl. the province-level Historical Time Periods guard added 2026-09-02), the mart build (`test_dmt_rental.py` — canonical-row uniqueness, the reliability sentinel, category ordering), and the static matrix engine (the three layout families, reliability columns, divider/footnote dropping, registry + catalogue wiring). All green.
+81 unit tests covering catalogue, geographies (incl. Ontario CSD + CT lookups), hmip, tidy (period parsing, snapshot CSV shape, subtitle period extraction, single-geo row preservation), validity (incl. the province-level Historical Time Periods guard added 2026-09-02), the rental mart build (`test_dmt_rental.py` — canonical-row uniqueness, the reliability sentinel, category ordering), the Scss mart build (`test_dmt_scss.py` — same correctness checks plus the Canada `Total`→`All` category normalization and geo_level assignment), and the static matrix engine (the three layout families, reliability columns, divider/footnote dropping, registry + catalogue wiring). All green.
 
 ---
 
@@ -105,7 +106,7 @@ Coverage spans Canada + 13 provinces + 42 Ontario CMAs + 147 Ontario CSDs + 1,58
 | Survey | Coverage |
 |---|---|
 | Rms | Vacancy / Availability / Rent / Universe — by Bedroom Type, Year of Construction, Structure Size, Rent Range, Rent Quartile, plus Summary Statistics. Canada + provinces + Ontario CMAs + Ontario CMA-member CSDs + Ontario CTs (15 tract-publishing tables; 2026-06-17). Massive 2026-06-09 recovery: bedroom-filter + tidy fixes plus `--refresh-empty-days 0` re-pull at all sub-CMA levels recovered rows hidden by stale empty markers. |
-| Scss | Starts, Completions, Intended Market, Unabsorbed Inventory — snapshot, Canada time-series, + Ontario CMAs |
+| Scss | Starts, Completions, Under Construction, Length of Construction, Absorbed Units, Share Absorbed at Completion, Unabsorbed Inventory — by Dwelling Type and (mostly) Intended Market. Canada + 12 provinces (Nunavut returns empty) + 43 Ontario CMAs + all 167 Ontario CMA-member CSDs with data (0 placeholders — unlike Rms, every CMA-member CSD has at least some Scss history). Full pull completed 2026-10-02; see [DATAMART_SCSS.md](DATAMART_SCSS.md). |
 | Census | Census-derived counts (Ontario CMAs) |
 | Srms | Secondary Rental Market (condo / suite) — 8 Ontario CMAs that publish Srms: Barrie, Hamilton, Kitchener – Cambridge – Waterloo, London, Ottawa, St. Catharines – Niagara, Toronto, Windsor. The other 35 Ontario CMAs return empty (confirmed 2026-06-09). |
 | Core Housing Need | Core housing need indicators (Ontario CMAs) |
@@ -126,9 +127,11 @@ All 128 catalogued assets downloaded to `data/raw/static/` (~50 MB; 118 xlsx + 1
 
 **Why only 18 of the parseable-looking files are spec'd:** a flat-matrix parse raises no error on a multi-dimensional table but produces wrong data, so each candidate is screened by a correctness gate (no all-null category; no duplicate `(geography, period, category)` keys) before earning a spec. Of 52 household-characteristics files: 17 clean, ~20 multi-dimensional (Tenure / Age group / Quintile breakdown — await a multi-dimension engine mode), 15 structural (no detectable header, or by-geography sheets). See DATA_DISCOVERY.md 2026-06-13.
 
-### Data mart
+### Data marts
 
 `data/marts/cmhc_rental.duckdb` — Ontario rental extract for analyst handoff. Star schema + 25 materialized metric tables, ~39 MB. CT level added 2026-06-17 (Rms only; CT rental is heavily confidentiality-suppressed). Live counts (observations, canonical, suppressed, geographies) and the coverage statement are in the mart's `_meta` table — query it rather than restating here. See [DATAMART.md](DATAMART.md). Rebuild: `uv run python scripts/build_dmt_rental.py`.
+
+`data/marts/cmhc_scss.duckdb` — starts/completions/under-construction + absorption extract, Canada + provinces + Ontario CMAs + Ontario CSDs. Star schema + 12 materialized metric tables, ~51 MB, 3.94M observations. Built 2026-10-02 — same design as the rental mart (`is_canonical` dedup, reliability sentinel, placeholder CSD rows), plus two Scss-specific quirks documented in `_meta`-adjacent docs: Canada's national total is quarterly (not monthly) and Dwelling-Type-only, and its raw category label (`'Total'`) is normalized to `'All'`. See [DATAMART_SCSS.md](DATAMART_SCSS.md) and the two 2026-10-02 entries in [DATA_DISCOVERY.md](DATA_DISCOVERY.md). Rebuild: `uv run python scripts/build_dmt_scss.py`.
 
 **Correctness pass (2026-06-18, from a hands-on mart evaluation):** (#1) the same value published through 2–5 `table_id` paths silently triplicated the headline cross-section query — added `is_canonical` (star keeps all paths; materialized tables filter to one row per logical cell). (#3) `sort_order` was alphabetical (`Studio` after `Total`) and absent from the metric tables — replaced with an explicit per-dimension order and joined in. (#4) `reliability IS NULL` was overloaded (suppressed vs no-info) and silently dropped ~335k valid rows from `reliability IN ('a','b')` — non-suppressed unrated rows now carry the `'n/a'` sentinel, so `NULL ⇔ is_suppressed`. (#2) `Summary Statistics` (a repackaging of metrics 1–6) dropped from the mart. Regression tests in `tests/test_dmt_rental.py`.
 
@@ -249,10 +252,11 @@ We deliberately do **not** denylist these — denylisting at the `table_id` leve
 9. **Geography vintage tagging** — record census year per row to flag boundary changes (matters more once we have CT data spanning multiple census vintages).
 10. **StatCan-sourced concordance catalogue** — vintage-tagged CSD → CMA / CD / Province crosswalk from StatCan SGC/GAF. Would replace the current ad-hoc lookups and let the mart populate `cma` for Census-Agglomeration CSDs that currently have `cma=NULL`. Multi-week effort; deferred.
 11. **Neighbourhoods + Survey Zones** as first-class Geography sets (data already in `cts_ontario.csv` via NBHDCODE / ZONECODE columns).
-12. **Other-domain data marts** — Scss (housing starts), Census, Core Housing Need each warrant their own DuckDB mart following the rental mart's pattern. On demand.
+12. **Other-domain data marts** — ~~Scss~~ shipped 2026-10-02 (see "Done since last revision"). Census, Core Housing Need still warrant their own DuckDB mart following the same pattern. On demand.
 13. **Static publications crawler** — only if HMIP + Open Gov together leave gaps worth filling.
 
 ### Done since last revision
+- ✅ Scss data mart shipped (2026-10-02): `data/marts/cmhc_scss.duckdb` — full Canada + 12 provinces + 43 Ontario CMAs + 167 Ontario CSD pull (10,080 CSD-level requests), 3.94M observations. Closes next-steps item #12 for Scss. See [DATAMART_SCSS.md](DATAMART_SCSS.md), [SCSS_GUIDE.md](../data/marts/SCSS_GUIDE.md), and the two 2026-10-02 [DATA_DISCOVERY.md](DATA_DISCOVERY.md) entries (Canada's quarterly/mislabeled total; one malformed CSD lookup row that 500s on every table).
 - ✅ Ontario CT pull complete (2026-06-17): all 15 tract-publishing Rms tables across 2,382 CTs; 1,589 CTs returned data (~1.29M CT rows). Parquet + `cmhc_rental.duckdb` mart rebuilt to CT level. Closes open item #10 and the largest Ontario-rental coverage gap.
 - ✅ Massive CSD-level Rms recovery (2026-06-09): re-pulled with `--refresh-empty-days 0`, +9,326 new (table, CSD) combos returning data, +461k rows in the parquet.
 - ✅ Ontario rental data mart shipped (2026-06-10): `data/marts/cmhc_rental.duckdb`. See [DATAMART.md](DATAMART.md).

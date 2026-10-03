@@ -468,3 +468,45 @@ Verified against the Ontario MMA Affordable Residential Units Bulletin (`data.on
 **Pending.** Re-run CMA / CSD / CT pulls with the same flags for finer-geo gains. Probe other dimensions' filter sets — bedroom won't be the last stale R entry.
 
 **Refs.** HMIP web view: `https://www03.cmhc-schl.gc.ca/hmip-pimh/en/TableMapChart/Table?TableId=2.2.33&GeographyId=11&GeographyTypeId=2`. R source: `https://raw.githubusercontent.com/mountainMath/cmhc/master/R/cmhc_tables.R`. Probe: `scripts/probe_table.py 2.2.33 --geo "Prince Edward Island"`.
+
+---
+
+### 2026-10-02 — Scss mart build: Canada's "All centres" total is quarterly and labels its total "Total" not "All"
+
+**Finding.** Building the new Starts/Completions data mart (`build_dmt_scss.py`), the Canada-level rows for Starts/Completions (`5.7.2` / `5.11.2`, the "All centres" population-threshold bucket) came back with two surprises: the series is **quarterly** (`1990/Q1`, …) while every other geography/series in Scss is monthly, and the Dwelling Type total category is literally `'Total'`, not `'All'` like every other table in the survey.
+
+**Why.** `5.7.2`/`5.11.2` are an older HMIP table family ("Historical ... by Dwelling Type (All Areas)") distinct from the `1.x` monthly Historical Time Periods family everything else in this mart comes from. They happen to be the only way to get a true Canada-wide national total (the `1.x` family's Canada-level entries are all population-threshold cuts — `10k`/`50k`/`Metro` — with no `Default`/`All` variant, per `validity.is_valid_for_geo`'s Canada branch). CMHC/the R package never reconciled the two families' category vocabulary.
+
+**Action.** `build_dmt_scss.py` excludes the `10k`/`50k`/`Metro` Canada table_ids entirely (mixing them into the same canonical cell as the true total would silently corrupt it, not deduplicate it — they're a different cut, not a duplicate path) and normalizes `'Total'` → `'All'` for Dwelling Type specifically (`_normalize_canada_total_category`). Documented prominently in `docs/DATAMART_SCSS.md` "Known limits" since a naive analyst query summing Canada's quarterly rows against CMA/province monthly rows by `period` would silently misalign.
+
+**Pending.** None — this is a stable upstream shape, not a bug to re-check. Worth keeping in mind if a future mart ever needs a Canada-level Under Construction figure: no `All` variant exists for it at all (only the three population-threshold cuts), so it simply isn't representable as a single national total from HMIP.
+
+**Refs.** `data/raw/Scss/5.7.2/Canada.csv`, `data/raw/Scss/5.11.2/Canada.csv`. `tests/test_dmt_scss.py::test_normalize_canada_total_category_only_touches_dwelling_type_total`.
+
+---
+
+### 2026-10-02 — One malformed Ontario CSD lookup row 500s on every Scss table
+
+**Finding.** The full Ontario CMA-member CSD Scss pull logged 60 deterministic HTTP 500s, all against a geography whose logged name was literally `" ()"` — an empty `CSDNAME` with an empty `CSDTYPE`, formatted by the usual `f"{CSDNAME} ({CSDTYPE})"` template. Every one of the ~60 valid Scss tables 500s for this one malformed entry; no other CSD is affected.
+
+**Why.** `csds_ontario_cma_members.csv` (sourced from mountainMath/cmhc's `.rda` lookup) has at least one row with blank name/type fields. `geographies._load_csd_csv` builds a `Geography` for every row unconditionally, so `pull_csds.py` dutifully tries to query HMIP for it — and HMIP 500s rather than returning "No data available" for a garbled `GeographyId`. `build_dmt_rental.py` and `build_dmt_scss.py` both already defensively skip `CSDNAME is None`-style rows when building their *geography dimension* lookups (so this never surfaces in either mart), but that guard doesn't stop the *pull* from wasting ~60 requests (and 3 retries each) attempting it.
+
+**Action.** None needed for mart correctness — the row is invisible to both marts by construction. Logged here so the 60 errors in a future pull's summary don't look like a new regression.
+
+**Pending.** Could add a defensive filter in `geographies._load_csd_csv` (skip rows with blank `CSDNAME`/`CSDTYPE` at load time, same guard the two mart builders already apply) to stop wasting requests on it during future pulls. Low priority — 60 wasted requests out of ~10,080 is noise.
+
+**Refs.** `data/logs/Ontario_CSD_(CMA-member)_20261003T000558Z.jsonl`, `data/logs/Ontario_CSD_(CMA-member)_20261003T004112Z.jsonl` (search `"outcome":"error"`). `src/cmhc/data/csds_ontario_cma_members.csv`.
+
+---
+
+### 2026-10-02 — Canada's "All Areas" Starts/Completions total has a large Q1/Q3-vs-Q2/Q4 sawtooth
+
+**Finding.** After the full Scss mart build, Canada's quarterly Starts total (`5.7.2`) showed an implausible-looking pattern: 2026 Q1 51,211 units, Q2 11,108; 2025 Q1 47,309, Q2 13,705, Q3 70,446, Q4 10,494 — a consistent ~4-5x swing between odd and even quarters, every year back through the series. First reaction was "parsing bug." It isn't: `data/raw/Scss/5.7.2/Canada.csv` has these exact numbers verbatim, and the Apartment column alone shows the same pattern almost identically repeating (~37k in Q1/Q3, ~9k in Q2/Q4) for several consecutive years, which is a stronger tell than the total line alone.
+
+**Why (unconfirmed).** Nothing in our pipeline transforms this value — it's a straight read of one CSV cell. The repeating, almost-identical magnitude of the swing year over year doesn't look like real construction seasonality (nobody builds 5x as many apartments in Q1 as Q2, every single year, to three-significant-figure consistency). The working hypothesis is a CMHC survey-methodology artifact — e.g. smaller/rural centres outside the monthly urban Starts survey get folded into this "All Areas" aggregate on a semi-annual or other non-monthly cadence, landing in specific quarters — but this is a guess, not verified against CMHC's methodology documentation or official release commentary.
+
+**Action.** Did not alter the data (it's a faithful copy of CMHC's own published figure). Flagged prominently in `docs/DATAMART_SCSS.md` "Known limits" with an explicit warning not to use it for a headline "Canada starts this quarter" claim without checking CMHC's official release first.
+
+**Pending.** Confirm against CMHC's published quarterly commentary or the mountainMath/cmhc package's own usage notes (if any) next time this series actually matters for an analysis. Worth checking whether the `10k`/`50k`/`Metro` Canada buckets (excluded from the mart, see the entry above) show the same sawtooth — if they don't, that would support the "rural/small-centre survey cadence" hypothesis; if they do too, the cause is elsewhere.
+
+**Refs.** `data/raw/Scss/5.7.2/Canada.csv`, `data/raw/Scss/5.11.2/Canada.csv`.
