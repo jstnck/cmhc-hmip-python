@@ -165,20 +165,37 @@ small number of completions makes the average unreliable:
 | Length of Construction | 8% | 44% | 60% |
 | Share Absorbed at Completion | <1% | 53% | 63% |
 
-The five count series — Starts, Completions, Under Construction, Absorbed Units, Unabsorbed
-Inventory — are never `**`. About 14% of all rows are suppressed; query `_meta.n_suppressed`
-for the live figure.
+CMHC itself never publishes `**` for the five count series — Starts, Completions, Under
+Construction, Absorbed Units, Unabsorbed Inventory. This mart marks a small number of
+Completions and Absorbed Units cells suppressed anyway, for a reporting gap CMHC's own data
+doesn't flag — see next paragraph. About 15% of all rows are suppressed; query
+`_meta.n_suppressed` for the live figure.
 
-**2023–24 gap in smaller centres — some zeros aren't real.** Completions drop to 0 for all of
-2023 and 2024 in 20 CMAs — 17 of the 20 quarterly ones plus three monthly CAs (Kawartha Lakes,
-North Bay, Sarnia) — and 55 CSDs, all of which had completions before and after. The other
-three quarterly CMAs show the same hole a little differently (Owen Sound and Tillsonburg: near
-zero in 2023, zero in 2024; Stratford: zero 2024–2025). It's a collection gap, not an absence of building, and it carries into the
-series derived from completions: Absorbed Units ~0, Length of Construction and Share Absorbed
-fully suppressed, and **Under Construction inflated**, since nothing is drawn off the stock
-(five small centres combined: 13,700 in 2022 → 31,470 in 2024 → 23,109 in 2025). Starts are
-unaffected, as is the Ontario province series. Outside this window a 0 in a count series is a
-true zero. The mart does not null these cells; exclude them yourself.
+**2023–24 reporting gap in smaller centres — nulled, not left as a false zero.** Completions
+drops to 0 for *all* of 2023 and 2024, simultaneously, in dozens of unrelated small centres that
+had completions before and after — a geo-year dropout rate (nonzero year followed by zero) of
+75 in 2023 and 14 in 2024, against a background of ~2/year across the other 35 years of
+history (worst non-gap year: 6). No real construction market does that. It's CMHC not
+collecting or publishing for a stretch, not an absence of building, and it carries into the
+series derived from completions: Absorbed Units reads near-zero the same two years, and
+**Under Construction inflates**, since nothing gets drawn off the stock when completions go
+unreported (five small centres combined: 13,700 in 2022 → 31,470 in 2024 → 23,109 in 2025 once
+reporting resumed).
+
+The build detects this itself (`build_dmt_scss._find_reporting_gaps`) rather than hardcoding
+2023/2024: a year is a candidate gap year only if an unusual number of geographies drop from
+nonzero to zero in it (≥10, chosen from the gap above); a specific geo is only flagged if it's
+zero in *every* candidate year **and** has real activity both before and after — which is what
+excludes a geo that simply stopped for good, and the three CMAs (Owen Sound, Stratford,
+Tillsonburg) whose decline was partial rather than a clean drop to zero. Flagged Completions and
+Absorbed Units cells are set to `value = NULL`, `reliability = NULL`, `is_suppressed = TRUE` —
+every dimension and category for that (geo, metric, year), the same shape as any other withheld
+cell, so `WHERE NOT is_suppressed` is enough to exclude them. **Under Construction is left
+exactly as CMHC published it** — inflated and unflagged — because nulling a number CMHC
+actually printed would misrepresent their publication; the inflation is a documented side
+effect of fixing Completions, not a mart bug to null away on its own. Starts and the Ontario
+province series are unaffected. Outside this gap, in these same geographies, a 0 in a count
+series is a true zero.
 
 **Quarterly areas and the province series.** The province row is CMHC's own Ontario series,
 not the sum of the CMA rows. Recently it's built like this: in 2026 it equals the sum of the
@@ -220,6 +237,7 @@ Intended Market tables Single-only. That build was committed in `967b029`; its
 | Ottawa Aug 2026 starts vs a live HMIP query with no filters | CMA 1,235 total / 841 apartments; Ottawa (CV) 1,140 / 810 — match |
 | Ontario apartment starts vs StatCan | 2022: 50,803; 2024: 45,936. StatCan 34-10-0135 (all areas): 51,055 / 46,096 (99.5% / 99.7%). 34-10-0154 (centres 10,000+): 48,837 / 44,267. StatCan figures as reported by the external review, not fetched here |
 | Share Absorbed at Completion | Real values (was 100% null from a `%`-parsing bug in `tidy`) |
+| 2023–24 geo-year dropout rate (nonzero → zero) vs. background | Completions: 75 / 14 vs. median 2, max 6 elsewhere in 1990–2026. Absorbed Units: 16 / 12 vs. median 2, max 4. Nulled accordingly — see "Column conventions" |
 
 Not run in this repo's build: a CMA-by-CMA, month-by-month comparison against StatCan
 34-10-0154.
@@ -338,9 +356,9 @@ blank name and HMIP 500s on it (DATA_DISCOVERY.md 2026-10-02).
 
 ## Known limits
 
-- **2023–24 small-centre gap** — Completions, Absorbed Units, the two per-unit metrics, and
-  Under Construction are unusable for ~80 smaller geographies in 2023–24. See "Column
-  conventions".
+- **2023–24 small-centre reporting gap** — Completions and Absorbed Units are nulled
+  (`is_suppressed`) for ~71 / ~16 geographies in 2023–24; Under Construction is left inflated
+  and unflagged for the same geographies. See "Column conventions".
 - **Quarterly areas** don't line up with monthly ones month by month, and **CSDs under-sum
   their CMA in older years** — see "Column conventions".
 - **The mart is a snapshot.** Scss publishes monthly, so a month-old mart is already behind.

@@ -580,6 +580,60 @@ Mirror case on `1.16.1` (Intended Market): catalogue filters give Rental 0 / All
 
 **Action.** Docs only for (1)–(3) and (5): `DATAMART_SCSS.md` and `SCSS_GUIDE.md` now describe quarterly areas, the gap (with an exclusion query), absorption scope, and the corrected StatCan table; the guide uses plain repo paths so it reads correctly when shipped beside the `.duckdb`. The gap cells are left in the data, not nulled. (4): both mart builders now record `git describe --always --dirty`; commit code before rebuilding a mart so `_meta` names the exact code.
 
-**Pending.** Cause of the 2023–24 gap; whether to null or flag those cells in the mart; whether to re-date quarterly rows (project-wide convention is start-of-period).
+**Pending.** Cause of the 2023–24 gap. Whether to null or flag those cells decided 2026-10-04 (next entry). Still open: whether to re-date quarterly rows (project-wide convention is start-of-period).
 
 **Refs.** `SELECT geo_name FROM starts_by_dwelling_type GROUP BY 1 HAVING count(DISTINCT extract(month FROM period)) < 12`; gap query in `data/marts/SCSS_GUIDE.md`.
+
+---
+
+### 2026-10-04 — SCSS 2023–24 reporting gap: nulled algorithmically, Under Construction left alone
+
+**Decision.** For the 2023–24 Completions/Absorbed Units reporting gap (previous entry), null
+the affected cells (`value`/`reliability` → NULL, `is_suppressed` → TRUE) rather than leave
+them as 0 with only documentation pointing at them. Leave Under Construction's resulting
+inflation alone — it's a real number CMHC published, not itself a withheld or malformed cell.
+
+**Why.** A 0 that's really "nothing recorded" behaves identically to a 0 that's really "zero
+units" for any query that doesn't know to check the docs first — `SUM(n_completions)` silently
+undercounts either way. That's the same failure mode as the original filter bug: a wrong number
+that looks plausible. Marking it `is_suppressed` (the mart's existing withheld-cell signal)
+protects a query that doesn't read the docs, the way the filter bug's victim couldn't have. Under
+Construction is different in kind: CMHC did publish that number, inflated or not, and nulling it
+would substitute our judgment for their publication rather than flag a gap in it.
+
+**Design: detect the gap algorithmically, not as a hardcoded year list.** The risk of hardcoding
+`[2023, 2024]` is a false negative later (CMHC does this again in some other year, mart doesn't
+catch it) and a false positive now (a lone small township's genuine zero year, if it happened to
+land in 2023 for an unrelated reason, would get nulled by a blunter per-geo rule with no
+cross-sectional check). Implemented as two stages in `build_dmt_scss.py`:
+
+1. **`_find_reporting_gaps`** counts, per year, how many geographies drop from a nonzero annual
+   total to zero (`dropouts(Y)`). Across 1990–2026 the median is ~2/year for both metrics, worst
+   non-gap year 6 (Completions) / 4 (Absorbed Units). 2023 hits 75 (Completions) / 16 (Absorbed
+   Units); 2024 hits 14 / 12. A year is a *candidate* gap year at `dropouts(Y) >= 10` —
+   comfortably inside the gap between background and signal, not fitted to land on 2023/2024
+   specifically.
+2. For each candidate year, a **specific geo** is only flagged if it's zero in *every* candidate
+   year **and** has real nonzero activity both before the earliest and after the latest. This is
+   what excludes a geo that permanently stopped (amalgamated, wound down) rather than resumed,
+   and why Owen Sound / Stratford / Tillsonburg — whose declines were partial (e.g. Stratford:
+   157 → 16 → 0 → 0), not a clean drop to zero — aren't flagged: they fail "zero in every
+   candidate year."
+
+Result: **71 geos nulled for Completions, 16 for Absorbed Units**, each for exactly the 2023 +
+2024 cells (both dimensions, every category — a zero annual 'All' total implies every row that
+year is zero, so detecting on the 'All' row is sufficient to null the rest). Mart-wide
+suppression: 14.45% → 14.77%.
+
+**Verified.** Collingwood 2023/2024 Completions: 0 (false zero) → NULL, `is_suppressed`. Owen
+Sound/Stratford/Tillsonburg: unchanged (correctly not flagged). Starts and the Ontario province
+series: unchanged (the gap doesn't touch them). Under Construction: unchanged, still inflated
+(Collingwood: 1,969 → 2,888 → 3,791 → 4,378 units, 2022–2025) — left as-is by design. The
+dimension-total build check (previous 2026-10-02 entry) still passes: nulled cells drop out of
+both sides of that comparison rather than registering as a mismatch.
+
+**Pending.** Nothing — this closes PROGRESS.md issue 18.
+
+**Refs.** `scripts/build_dmt_scss.py::_find_reporting_gaps`, `::_null_reporting_gaps`.
+`tests/test_dmt_scss.py` (6 tests: threshold detection, background-rate rejection, the
+never-resumes exclusion, per-metric independence, and the full null-application shape).

@@ -358,6 +358,103 @@ def _apply_reliability_sentinel(fact: pl.DataFrame) -> pl.DataFrame:
     )
 
 
+# Background rate of geo-year dropouts (nonzero year -> zero year) is ~2/year
+# across 1990-2026 for both Completions and Absorbed Units; the worst non-gap
+# year is 6. 2023 (75 Completions dropouts, 16 Absorbed Units) and 2024 (14,
+# 12) are 2-12x that. 10 is a threshold with headroom on both sides, chosen
+# from this data, not fitted to land on 2023/2024 specifically -- see
+# docs/DATA_DISCOVERY.md 2026-10-04.
+_GAP_DROPOUT_THRESHOLD = 10
+
+
+def _find_reporting_gaps(fact: pl.DataFrame, metric_id: int) -> set[tuple[str, int]]:
+    """(geo_id, year) cells where `metric_id`'s annual total is zero for a
+    *systemic* reason -- CMHC stopped collecting for a stretch, not a real
+    lull or a geo that permanently stopped. Detected on Dwelling Type 'All'
+    (sufficient: every value is >= 0, so a zero annual total implies every
+    row that year, in both dimensions, is zero).
+
+    Two-stage, data-driven -- no hardcoded years:
+      1. A year is a *candidate* gap year if an unusual number of geographies
+         drop from nonzero to zero that year (>= _GAP_DROPOUT_THRESHOLD).
+      2. A specific geo is flagged only if it's zero in every candidate year
+         AND has real nonzero activity both before the earliest candidate
+         year and after the latest -- this is what rules out a geo that
+         simply stopped (amalgamated, wound down) rather than resumed.
+    """
+    annual = (
+        fact.filter((pl.col("metric_id") == metric_id) & (pl.col("dimension") == "Dwelling Type") & (pl.col("category") == "All"))
+            .with_columns(pl.col("period").dt.year().alias("year"))
+            .group_by(["geo_id", "year"]).agg(pl.col("value").sum().alias("total"))
+    )
+    by_geo: dict[str, dict[int, float]] = {}
+    for geo_id, year, total in annual.iter_rows():
+        by_geo.setdefault(geo_id, {})[year] = total
+
+    dropouts: dict[int, int] = {}
+    for years in by_geo.values():
+        for y in years:
+            if y - 1 in years and years[y - 1] > 0 and years[y] == 0:
+                dropouts[y] = dropouts.get(y, 0) + 1
+    gap_years = {y for y, c in dropouts.items() if c >= _GAP_DROPOUT_THRESHOLD}
+    if not gap_years:
+        return set()
+
+    lo, hi = min(gap_years), max(gap_years)
+    out: set[tuple[str, int]] = set()
+    for geo_id, years in by_geo.items():
+        if any(years.get(y) != 0 for y in gap_years):
+            continue
+        before = any(v > 0 for y, v in years.items() if y < lo)
+        after = any(v > 0 for y, v in years.items() if y > hi)
+        if before and after:
+            out.update((geo_id, y) for y in gap_years)
+    return out
+
+
+def _null_reporting_gaps(fact: pl.DataFrame, metrics_df: pl.DataFrame) -> tuple[pl.DataFrame, dict[str, int]]:
+    """Null Completions/Absorbed Units cells in a systemic reporting gap
+    (approved decision, see docs/DATA_DISCOVERY.md 2026-10-04): value and
+    reliability -> NULL, is_suppressed -> TRUE, same shape as any other
+    withheld cell. Applied to every row for the affected (geo, metric, year)
+    -- both dimensions, every category -- since a zero annual 'All' total
+    implies every row that year is zero.
+
+    Deliberately NOT extended to Under Construction, which is inflated by
+    the same gap (nothing is drawn off the stock when completions go
+    unreported) but isn't itself a reporting failure -- nulling a number
+    that was actually published would misrepresent what CMHC said. Length of
+    Construction / Share Absorbed at Completion need no action: CMHC already
+    publishes them suppressed (`**`) for these cells.
+    """
+    summary: dict[str, int] = {}
+    gap_cells: list[tuple[str, int, int]] = []
+    for metric_name in ("Completions", "Absorbed Units"):
+        mid = int(metrics_df.filter(pl.col("metric_name") == metric_name)["metric_id"][0])
+        cells = _find_reporting_gaps(fact, mid)
+        summary[metric_name] = len({g for g, _ in cells})
+        gap_cells.extend((g, y, mid) for g, y in cells)
+
+    if not gap_cells:
+        return fact, summary
+
+    gaps_df = (
+        pl.DataFrame(gap_cells, schema=["geo_id", "year", "metric_id"], orient="row")
+          .with_columns(pl.col("metric_id").cast(pl.Int16), pl.lit(True).alias("_is_gap"))
+    )
+    fact = (
+        fact.with_columns(pl.col("period").dt.year().alias("_year"))
+            .join(gaps_df, left_on=["geo_id", "metric_id", "_year"], right_on=["geo_id", "metric_id", "year"], how="left")
+            .with_columns(pl.col("_is_gap").fill_null(False))
+    )
+    fact = fact.with_columns(
+        pl.when(pl.col("_is_gap")).then(pl.lit(None, dtype=pl.Float64)).otherwise(pl.col("value")).alias("value"),
+        pl.when(pl.col("_is_gap")).then(pl.lit(None, dtype=pl.String)).otherwise(pl.col("reliability")).alias("reliability"),
+        pl.when(pl.col("_is_gap")).then(True).otherwise(pl.col("is_suppressed")).alias("is_suppressed"),
+    ).drop(["_year", "_is_gap"])
+    return fact, summary
+
+
 def _add_is_canonical(fact: pl.DataFrame, ts_table_ids: set[str]) -> pl.DataFrame:
     """See build_dmt_rental.py's version -- identical logic. Kept for schema
     parity with the rental mart: since _is_mart_table admits only each geo's
@@ -464,6 +561,10 @@ def main() -> None:
     lookups = _canonical_geo_lookups()
     geos_df, placeholders = _build_geographies_dim(fact, lookups, add_placeholders=True)
     fact = _attach_geo_id(fact, geos_df)
+
+    fact, gap_summary = _null_reporting_gaps(fact, metrics_df)
+    if gap_summary:
+        print(f"  Reporting-gap cells nulled (2026-10-04 decision): {gap_summary}")
 
     fact = _add_is_canonical(fact, set(table_id_map))
     n_canonical = int(fact["is_canonical"].sum())

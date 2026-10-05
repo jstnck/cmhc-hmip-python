@@ -120,6 +120,92 @@ def test_dimension_total_check_passes_when_totals_agree():
     assert bm._dimension_total_mismatches(fact).height == 0
 
 
+# --- reporting-gap detection (2026-10-04 decision) ----------------------------
+
+from datetime import date  # noqa: E402
+
+
+def _annual_row(geo_id, year, value, metric_id=1, dimension="Dwelling Type", category="All"):
+    return {"metric_id": metric_id, "geo_id": geo_id, "period": date(year, 1, 1),
+            "dimension": dimension, "category": category, "value": value}
+
+
+def _systemic_dropout_fact(n_geos=None, resumes=True, metric_id=1):
+    """n_geos (default: the threshold) drop from 5 -> 0 in 2021, each with a
+    normal year on both sides. `resumes=False` leaves them at 0 forever."""
+    n_geos = n_geos if n_geos is not None else bm._GAP_DROPOUT_THRESHOLD
+    rows = []
+    for i in range(n_geos):
+        geo = f"geo_{i}"
+        rows.append(_annual_row(geo, 2020, 5.0, metric_id))
+        rows.append(_annual_row(geo, 2021, 0.0, metric_id))
+        rows.append(_annual_row(geo, 2022, 5.0 if resumes else 0.0, metric_id))
+    return pl.DataFrame(rows)
+
+
+def test_find_reporting_gaps_flags_a_mass_dropout_year():
+    fact = _systemic_dropout_fact()
+    gaps = bm._find_reporting_gaps(fact, metric_id=1)
+    assert gaps == {(f"geo_{i}", 2021) for i in range(bm._GAP_DROPOUT_THRESHOLD)}
+
+
+def test_find_reporting_gaps_ignores_background_rate():
+    """Fewer geos than the threshold dropping in the same year isn't a
+    systemic gap -- could just be unrelated small-area lulls."""
+    fact = _systemic_dropout_fact(n_geos=bm._GAP_DROPOUT_THRESHOLD - 1)
+    assert bm._find_reporting_gaps(fact, metric_id=1) == set()
+
+
+def test_find_reporting_gaps_excludes_geos_that_never_resume():
+    """A mass dropout year is still detected (other geos resume), but a geo
+    that stays at zero afterward looks like it stopped for good, not a
+    reporting gap -- it's excluded even though its own year is flagged."""
+    fact = pl.concat([
+        _systemic_dropout_fact(n_geos=bm._GAP_DROPOUT_THRESHOLD),
+        _systemic_dropout_fact(n_geos=1, resumes=False).with_columns(
+            pl.col("geo_id").str.replace("geo_0", "geo_never_resumes")
+        ),
+    ])
+    gaps = bm._find_reporting_gaps(fact, metric_id=1)
+    assert ("geo_never_resumes", 2021) not in gaps
+    assert ("geo_0", 2021) in gaps
+
+
+def test_find_reporting_gaps_is_per_metric():
+    fact = _systemic_dropout_fact(metric_id=1)
+    assert bm._find_reporting_gaps(fact, metric_id=2) == set()
+
+
+def test_null_reporting_gaps_nulls_every_dimension_and_category():
+    """A flagged (geo, year) cell gets every row for that metric nulled --
+    not just the Dwelling Type 'All' row used to detect it."""
+    base = _systemic_dropout_fact()  # metric_id=1, Dwelling Type / All
+    extra_rows = [
+        _annual_row("geo_0", 2021, 0.0, metric_id=1, dimension="Dwelling Type", category="Apartment"),
+        _annual_row("geo_0", 2021, 0.0, metric_id=1, dimension="Intended Market", category="Rental"),
+        _annual_row("geo_0", 2021, 99.0, metric_id=2, dimension="Dwelling Type", category="All"),  # untouched metric
+    ]
+    fact = pl.concat([base, pl.DataFrame(extra_rows)]).with_columns(
+        pl.lit(None, dtype=pl.String).alias("reliability"),
+        pl.lit(False).alias("is_suppressed"),
+    )
+    metrics_df = pl.DataFrame({"metric_id": [1, 2], "metric_name": ["Completions", "Absorbed Units"]})
+    out, summary = bm._null_reporting_gaps(fact, metrics_df)
+
+    assert summary == {"Completions": bm._GAP_DROPOUT_THRESHOLD, "Absorbed Units": 0}
+    gap_rows = out.filter((pl.col("geo_id") == "geo_0") & (pl.col("period") == date(2021, 1, 1)) & (pl.col("metric_id") == 1))
+    assert gap_rows.height == 3  # the two extra rows plus the base annual row
+    assert gap_rows["value"].is_null().all()
+    assert gap_rows["reliability"].is_null().all()
+    assert gap_rows["is_suppressed"].all()
+
+    # Untouched: a different metric, and a different year for the same geo.
+    other_metric = out.filter((pl.col("geo_id") == "geo_0") & (pl.col("metric_id") == 2))
+    assert other_metric["value"].to_list() == [99.0]
+    other_year = out.filter((pl.col("geo_id") == "geo_0") & (pl.col("period") == date(2020, 1, 1)))
+    assert other_year["value"].to_list() == [5.0]
+
+
 # --- geo_level assignment ----------------------------------------------------
 
 def test_assign_geo_level_drops_out_of_scope_geographies():

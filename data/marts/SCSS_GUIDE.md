@@ -166,23 +166,30 @@ HAVING count(DISTINCT extract(month FROM period)) < 12
 ORDER BY 1, 2;
 ```
 
-### Exclude the 2023–24 small-centre completions gap
+### The 2023–24 small-centre reporting gap — already handled
 
-Completions are 0 throughout 2023–24 in ~80 smaller geographies — a collection gap, not real
-zeros — which also zeroes Absorbed Units and inflates Under Construction there. One way to drop
-those geo-years (it catches 94 geographies, a slightly wider net than the core ~80, and may also
-drop a genuine zero year for a very small township):
+For ~71 geographies, CMHC stopped reporting Completions for all of 2023 and 2024; ~16 of
+those also drop out in Absorbed Units. The build detects this (a mass dropout from nonzero to
+zero, not a hand-picked year list) and nulls those cells, so `WHERE NOT is_suppressed` is all
+you need:
 
 ```sql
-WITH gap AS (
-  SELECT geo_name, period_year
-  FROM   completions_by_dwelling_type
-  WHERE  dwelling_type = 'All' AND period_year IN (2023, 2024)
-  GROUP BY 1, 2 HAVING sum(n_completions) = 0
-)
-SELECT c.*
-FROM   completions_by_dwelling_type c
-ANTI JOIN gap USING (geo_name, period_year);
+SELECT geo_name, period, n_completions
+FROM   completions_by_dwelling_type
+WHERE  cma = 'Collingwood' AND dwelling_type = 'All' AND NOT is_suppressed
+ORDER BY period;
+```
+
+**Under Construction is not nulled** — the gap inflates it (nothing gets drawn off the stock
+when completions go unreported), but that number is what CMHC actually published, so the mart
+leaves it alone rather than null a real published figure:
+
+```sql
+SELECT period, n_under_construction
+FROM   under_construction_by_dwelling_type
+WHERE  geo_name = 'Collingwood' AND dwelling_type = 'All'
+ORDER BY period;
+-- climbs through 2023-24 as completions go unreported, then drops once reporting resumes
 ```
 
 ### What share of starts are rental-intended?
@@ -264,7 +271,8 @@ SELECT max(updated_at) AS freshest, min(updated_at) AS stalest FROM scss_observa
 | Sum CMAs expecting the Ontario figure | don't — the province is CMHC's own series; CMAs add up to 87–98% of it annually, and single months can differ either way |
 | Compare quarterly areas, or province vs CMA | use quarters or years, not single months — quarterly rows are dated at the quarter's first month, and the province books them in its last |
 | Sum a CMA's CSDs | matches the CMA in 98% of 2020s months, but CSDs sum low further back (2021 boundaries vs older CMA figures) — use the CMA row for CMA totals |
-| See `value = 0` in a count metric | a true zero — **except** Completions (and Absorbed Units) in ~80 smaller geographies for 2023–24, a collection gap that also inflates Under Construction there |
+| See `value = 0` in a count metric | a true zero. The 2023–24 reporting gap (Completions/Absorbed Units, ~71/~16 geos) is already nulled, not left as 0 — see below |
+| See Under Construction climb oddly in 2023–24 for a small centre | the 2023–24 gap inflates it; CMHC's own published number, left as-is |
 | Use Length of Construction / Share Absorbed | filter `NOT is_suppressed`; ~half of CMA and ~60% of CSD cells are `**` |
 | Read the absorption series | homeowner and condominium units only, counted when **sold**; rental units aren't tracked |
 | Look for the `'Unknown'` intended market | exists only for Starts and Under Construction; Absorbed Units has Homeowner / Condo / All only |
