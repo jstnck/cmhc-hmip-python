@@ -156,10 +156,13 @@ def test_find_reporting_gaps_ignores_background_rate():
     assert bm._find_reporting_gaps(fact, metric_id=1) == set()
 
 
-def test_find_reporting_gaps_excludes_geos_that_never_resume():
-    """A mass dropout year is still detected (other geos resume), but a geo
-    that stays at zero afterward looks like it stopped for good, not a
-    reporting gap -- it's excluded even though its own year is flagged."""
+def test_find_reporting_gaps_flags_even_without_after_evidence():
+    """2026-10-05 redesign: "after" evidence is NOT required. A geo that was
+    active for years, then went to exactly zero in a mass-dropout year and
+    (in this snapshot) hasn't recovered, is still flagged -- real Ontario
+    cases (Erin, Penetanguishene) hadn't recovered as of the 2026-10 pull,
+    and requiring "after" excluded them even though dozens of unrelated
+    geos went to zero in the exact same year."""
     fact = pl.concat([
         _systemic_dropout_fact(n_geos=bm._GAP_DROPOUT_THRESHOLD),
         _systemic_dropout_fact(n_geos=1, resumes=False).with_columns(
@@ -167,8 +170,39 @@ def test_find_reporting_gaps_excludes_geos_that_never_resume():
         ),
     ])
     gaps = bm._find_reporting_gaps(fact, metric_id=1)
-    assert ("geo_never_resumes", 2021) not in gaps
+    assert ("geo_never_resumes", 2021) in gaps
     assert ("geo_0", 2021) in gaps
+
+
+def test_find_reporting_gaps_excludes_a_geo_with_no_before_evidence():
+    """A geo whose *first ever* data point falls inside a gap year has
+    nothing to compare against, so it's excluded -- real case: Essa, first
+    tracked exactly 2023, zero completions 2023-24, resumes 2025. Plausibly
+    just a new area whose first completions lag its first starts by the
+    construction period, not evidence of the gap."""
+    fact = pl.concat([
+        _systemic_dropout_fact(n_geos=bm._GAP_DROPOUT_THRESHOLD),
+        pl.DataFrame([_annual_row("geo_new", 2021, 0.0), _annual_row("geo_new", 2022, 5.0)]),
+    ])
+    assert ("geo_new", 2021) not in bm._find_reporting_gaps(fact, metric_id=1)
+
+
+def test_find_reporting_gaps_flags_years_independently_per_geo():
+    """Real case: Kincardine had a real-looking 2023 (one stray nonzero
+    quarter summing to a plausible annual figure) but a clean zero 2024;
+    Lambton Shores the same shape. Each candidate year is judged on its own
+    per geo -- a geo can be flagged for one gap year and not another."""
+    fact = pl.concat([
+        _systemic_dropout_fact(n_geos=bm._GAP_DROPOUT_THRESHOLD),  # makes 2021 a candidate year
+        _systemic_dropout_fact(n_geos=bm._GAP_DROPOUT_THRESHOLD, metric_id=1).with_columns(
+            pl.col("geo_id").str.replace_all("geo_", "geo2_")
+        ).filter(pl.col("period") != date(2021, 1, 1)),  # drop the clean-zero 2021 rows...
+    ])
+    partial = pl.DataFrame([_annual_row("geo2_0", 2021, 3.0)])  # ...replace with a stray nonzero
+    fact = pl.concat([fact, partial])
+    gaps = bm._find_reporting_gaps(fact, metric_id=1)
+    assert ("geo2_0", 2021) not in gaps  # real-looking year, not flagged
+    assert ("geo_0", 2021) in gaps       # the clean-zero geos still are
 
 
 def test_find_reporting_gaps_is_per_metric():
@@ -176,34 +210,87 @@ def test_find_reporting_gaps_is_per_metric():
     assert bm._find_reporting_gaps(fact, metric_id=2) == set()
 
 
+def _fact_with_defaults(rows):
+    return pl.DataFrame(rows).with_columns(
+        pl.lit(None, dtype=pl.String).alias("reliability"),
+        pl.lit(False).alias("is_suppressed"),
+        pl.lit(False).alias("is_mart_corrected"),
+    )
+
+
 def test_null_reporting_gaps_nulls_every_dimension_and_category():
     """A flagged (geo, year) cell gets every row for that metric nulled --
-    not just the Dwelling Type 'All' row used to detect it."""
+    not just the Dwelling Type 'All' row used to detect it -- and is marked
+    is_mart_corrected so it's distinguishable from real CMHC `**`."""
     base = _systemic_dropout_fact()  # metric_id=1, Dwelling Type / All
     extra_rows = [
         _annual_row("geo_0", 2021, 0.0, metric_id=1, dimension="Dwelling Type", category="Apartment"),
         _annual_row("geo_0", 2021, 0.0, metric_id=1, dimension="Intended Market", category="Rental"),
         _annual_row("geo_0", 2021, 99.0, metric_id=2, dimension="Dwelling Type", category="All"),  # untouched metric
     ]
-    fact = pl.concat([base, pl.DataFrame(extra_rows)]).with_columns(
-        pl.lit(None, dtype=pl.String).alias("reliability"),
-        pl.lit(False).alias("is_suppressed"),
-    )
-    metrics_df = pl.DataFrame({"metric_id": [1, 2], "metric_name": ["Completions", "Absorbed Units"]})
+    fact = _fact_with_defaults(base.to_dicts() + extra_rows)
+    metrics_df = pl.DataFrame({"metric_id": [1, 2, 3], "metric_name": ["Completions", "Absorbed Units", "Length of Construction"]})
     out, summary = bm._null_reporting_gaps(fact, metrics_df)
 
-    assert summary == {"Completions": bm._GAP_DROPOUT_THRESHOLD, "Absorbed Units": 0}
+    assert summary["Completions"] == bm._GAP_DROPOUT_THRESHOLD
+    assert summary["Absorbed Units"] == 0
     gap_rows = out.filter((pl.col("geo_id") == "geo_0") & (pl.col("period") == date(2021, 1, 1)) & (pl.col("metric_id") == 1))
     assert gap_rows.height == 3  # the two extra rows plus the base annual row
     assert gap_rows["value"].is_null().all()
     assert gap_rows["reliability"].is_null().all()
     assert gap_rows["is_suppressed"].all()
+    assert gap_rows["is_mart_corrected"].all()
 
     # Untouched: a different metric, and a different year for the same geo.
     other_metric = out.filter((pl.col("geo_id") == "geo_0") & (pl.col("metric_id") == 2))
     assert other_metric["value"].to_list() == [99.0]
+    assert not other_metric["is_mart_corrected"].any()
     other_year = out.filter((pl.col("geo_id") == "geo_0") & (pl.col("period") == date(2020, 1, 1)))
     assert other_year["value"].to_list() == [5.0]
+
+
+# --- corrupted-zero-year detection (Length of Construction, 2026-10-05) -------
+
+def test_find_corrupted_zero_years_flags_an_implausible_zero_rate():
+    """1 month can't be 0 months of construction; a year where that reading
+    dominates (unlike the ~1% background rate of a real metric) is corrupt."""
+    rows = [{"metric_id": 4, "value": 0.0 if month <= 10 else 6.0} for month in range(1, 13)]
+    rows += [{"metric_id": 4, "value": 6.0} for _ in range(12)]  # a clean comparison year
+    fact = pl.DataFrame(rows).with_columns(
+        pl.Series("period", [date(2020, m, 1) for m in range(1, 13)] + [date(2021, m, 1) for m in range(1, 13)])
+    )
+    assert bm._find_corrupted_zero_years(fact, metric_id=4) == {2020}
+
+
+def test_find_corrupted_zero_years_ignores_a_normal_background_rate():
+    rows = [{"metric_id": 4, "value": 0.0 if m == 1 else 6.0, "period": date(2020, m, 1)} for m in range(1, 13)]
+    fact = pl.DataFrame(rows)
+    assert bm._find_corrupted_zero_years(fact, metric_id=4) == set()
+
+
+# --- lifetime-unsurveyed geographies (Absorbed/Unabsorbed, 2026-10-05) --------
+
+def test_drop_unsurveyed_geos_drops_a_geo_that_is_always_zero():
+    always_zero = [_annual_row("geo_never_surveyed", y, 0.0, metric_id=2) for y in (2020, 2021, 2022)]
+    real_geo = [_annual_row("geo_real", y, 10.0, metric_id=2) for y in (2020, 2021, 2022)]
+    fact = pl.DataFrame(always_zero + real_geo)
+    metrics_df = pl.DataFrame({"metric_id": [2, 7], "metric_name": ["Absorbed Units", "Unabsorbed Inventory"]})
+    out, summary = bm._drop_unsurveyed_geos(fact, metrics_df)
+
+    assert summary["Absorbed Units"] == 1
+    assert "geo_never_surveyed" not in out["geo_id"].to_list()
+    assert "geo_real" in out["geo_id"].to_list()
+
+
+def test_drop_unsurveyed_geos_leaves_a_temporary_gap_alone():
+    """A geo that's zero for a stretch but has real nonzero elsewhere is a
+    reporting gap (_find_reporting_gaps' job), not lifetime-unsurveyed."""
+    rows = [_annual_row("geo_gap", y, 10.0 if y != 2023 else 0.0, metric_id=2) for y in (2022, 2023, 2024)]
+    fact = pl.DataFrame(rows)
+    metrics_df = pl.DataFrame({"metric_id": [2, 7], "metric_name": ["Absorbed Units", "Unabsorbed Inventory"]})
+    out, summary = bm._drop_unsurveyed_geos(fact, metrics_df)
+    assert summary["Absorbed Units"] == 0
+    assert out.height == fact.height
 
 
 # --- geo_level assignment ----------------------------------------------------

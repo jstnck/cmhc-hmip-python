@@ -637,3 +637,112 @@ both sides of that comparison rather than registering as a mismatch.
 **Refs.** `scripts/build_dmt_scss.py::_find_reporting_gaps`, `::_null_reporting_gaps`.
 `tests/test_dmt_scss.py` (6 tests: threshold detection, background-rate rejection, the
 never-resumes exclusion, per-metric independence, and the full null-application shape).
+
+---
+
+### 2026-10-05 — SCSS: the gap fix under-covered, plus two more "not collected reads as 0" bugs
+
+**Finding.** A third external review of the 2026-10-04 mart raised six numbered issues and a
+handful of FYIs. All six were independently checked against this mart's own data (not taken on
+faith) before acting; five held up, one didn't apply as framed.
+
+1. **The 2023-24 gap fix under-covered.** The 2026-10-04 design required a geo to be zero in
+   *every* candidate year *and* have real activity both before and after. Verified three
+   distinct under-coverage shapes: Essa (first tracked 2023, so no "before" exists — correctly
+   excluded, see Why); Kincardine and Lambton Shores (a real-looking 2023 — one stray nonzero
+   quarter near their normal annual scale — but a clean zero 2024, excluded because 2023 wasn't
+   also clean); Erin and Penetanguishene (decades of near-continuous activity, then zero every
+   quarter from 2023 through the latest 2026 data with no recovery yet, excluded for lack of
+   "after" evidence). Laird and South Stormont were also checked as a sanity bound on the other
+   side: both are naturally lumpy small CSDs with many zero months even in ordinary years —
+   confirmed their *annual* zero-rate in 2023/24 isn't actually anomalous relative to their own
+   history until 2024 specifically, which is why the fix below still flags their 2024 (matching
+   the population-wide signal) without flagging their noisier 2023.
+2. **"Not collected" was flagged identically to CMHC's own `**`.** Correct as described —
+   `is_suppressed` didn't distinguish this mart's own inference from CMHC's native
+   confidentiality withholding.
+3. **Length of Construction read exactly 0.0 for all of 1992 and 1993.** Confirmed: 956 of 956
+   CMA-level cells in 1992, 902 of 902 in 1993 — every other year 1990-2026 sits at 0.2-1.7%.
+   0 months to complete a unit is physically impossible, so this is corrupt by construction,
+   not a sampling artifact.
+4. **Absorbed Units / Unabsorbed Inventory read 0 for 20 CMAs and dozens of CSDs, always.**
+   Confirmed exactly: the 20 CMAs are precisely the 20 quarterly-reporting ones already
+   documented (2026-10-04), each 0 for every one of their 94-146 periods; 47 CSDs (Absorbed
+   Units) / 55 CSDs (Unabsorbed Inventory) likewise. Checked that Share Absorbed at Completion
+   (the related % metric) does NOT have this problem for the same CMAs — it's already 100%
+   `**` for them, so CMHC's own suppression already covers it; only the raw unit-count series
+   leak a literal 0.
+5. **Two CSDs (Grey Highlands, Nipissing, Unorganized, North Part) are 0 for every metric,
+   every period in their history.** Confirmed via live HMIP query (not a pull artifact): Grey
+   Highlands' own series starts 2023 Q1 and is 0 through 2026 Q2 live; Nipissing starts 2017-01
+   and is 0 through 2026-08 live. Also confirmed via `cmas.csv` that Grey Highlands' CMHC
+   METCODE (6209) isn't in our CMA lookup at all — cosmetic (its `cma` column reads NULL), not
+   related to the zero pattern.
+6. **Doc staleness** (stale StatCan table citation, "88-98%" vs the actual 87-98%, the 967b029
+   commit description, absorption "sold or rented" wording, `Unknown` market scope, relative
+   links outside the repo). Re-checked word for word against the current docs: all but the
+   StatCan-comparison-not-yet-run line were already fixed in the 2026-10-04 pass; that review
+   was evidently reading an earlier cached copy. The StatCan comparison itself — the reviewer
+   reports running it for all 15 of our true (100,000+) CMAs against table 34-10-0154, exact
+   match from 2023, within 1% over 1990-2026 outside two named exceptions (Ottawa 2003-2022,
+   Kitchener 2019-09) — is recorded in DATAMART_SCSS.md as reported by the review, not
+   independently re-run here.
+
+**Why.** (1) The original design's "before AND after" bracket was meant to exclude a geo that
+permanently stopped for an unrelated reason. In practice it excluded real victims of the same
+gap whose evidence was asymmetric (only before, or only after, or clean in one candidate year
+but not the other) at least as often as it excluded a genuine false positive. Given the
+candidate *years* are themselves established by a population-wide statistical test (≥10 geos
+dropping at once — strong evidence independent of any one geo's history), a specific geo's own
+bracket only needs "before" to be reasonably confident the cause is the same, not "after" too.
+(3) and (4) are the same underlying failure mode as (1) — CMHC not collecting something reads
+as a literal `0` instead of an HTTP-level absence — but surface differently: (1) is specific
+geos dropping out in specific years (detected via cross-sectional dropout rate), (3) is every
+geo at once in specific years (detected via same-year zero-rate, no per-geo bracket needed),
+(4) is specific geos for their *entire* history (detected via lifetime-always-zero, no temporal
+signal needed at all — there's no "before" to compare against because the geo was simply never
+in that survey's scope).
+
+**Action.**
+- `_find_reporting_gaps` redesigned: evaluates each candidate year independently per geo
+  (requires only "zero this year AND real activity in some earlier year"), dropping the
+  "after" requirement and the "zero in every candidate year simultaneously" requirement.
+  Flags 90 geos for Completions (was 71), 29 for Absorbed Units (was 16).
+- New `_find_corrupted_zero_years`: per-year zero-rate against a ≥10% threshold (vs. ~1%
+  background), metric-agnostic. Flags {1992, 1993} for Length of Construction; nulls every
+  cell for that metric in those years, all geographies at once.
+- New `_drop_unsurveyed_geos`: for Absorbed Units / Unabsorbed Inventory, drops (not nulls)
+  every row for a geo whose value is 0 for literally every period it has. 67 geos dropped for
+  Absorbed Units (20 CMA + 47 CSD), 75 for Unabsorbed Inventory (20 CMA + 55 CSD) — rows
+  removed because there's no cell CMHC ever meant to fill, unlike a temporary gap.
+- New `is_mart_corrected` column (star + all 12 materialized tables): TRUE only for cells this
+  mart itself nulled (the three corrections above). Always a subset of `is_suppressed` —
+  CMHC's own `**` cells are `is_suppressed` with `is_mart_corrected = FALSE`. `_meta.n_mart_corrected`
+  added alongside `n_suppressed`.
+- Grey Highlands / Nipissing (finding 5): left untouched. No action taken — there's no
+  population-level dropout evidence tying them to the reporting gap, and a lifetime of silence
+  from a small, newly-tracked rural area is a weaker signal than the cross-sectional test the
+  other three corrections rely on. Documented as a known curiosity (DATAMART_SCSS.md "Column
+  conventions" and PROGRESS.md issue 20) rather than nulled or dropped.
+- Finding 6: no further doc changes needed beyond incorporating the StatCan comparison result
+  and the three fixes above into DATAMART_SCSS.md / SCSS_GUIDE.md / PROGRESS.md.
+
+**Verified post-fix.** Essa, Laird's 2023, Kincardine's 2023, Lambton Shores' 2023: still
+correctly real/unflagged. Kincardine's 2024, Lambton Shores' 2024, Erin, Penetanguishene,
+Laird's 2024: now correctly flagged. Grey Highlands / Nipissing: `is_mart_corrected = FALSE`
+throughout, rows still present. Toronto `absorbed_units_by_dwelling_type`: still 2,200 rows.
+Collingwood `absorbed_units_by_dwelling_type`: 0 rows (was present-but-zero before this fix).
+`is_mart_corrected` is a strict subset of `is_suppressed` mart-wide (0 counterexamples).
+Mart-wide: `is_suppressed` 14.77% → 15.59%, `is_mart_corrected` 1.07% of all rows. All 95
+tests pass (11 covering this entry's three correction functions).
+
+**Pending.** Nothing from this review's six numbered issues. The FYI items (Ottawa vs.
+34-10-0154, CA-vs-CSD-sum mismatches, Length of Construction outlier highs) are recorded in
+DATAMART_SCSS.md "FYI: unexplained, probably not bugs" and PROGRESS.md issue 21 — explicitly
+not bugs per the review, not actioned.
+
+**Refs.** `scripts/build_dmt_scss.py::_find_reporting_gaps`, `::_find_corrupted_zero_years`,
+`::_drop_unsurveyed_geos`, `::_null_cells`. `tests/test_dmt_scss.py` (11 tests covering all
+three correction types, including the per-year-independent and before-only redesign). Live HMIP
+verification: `cmhc.hmip.fetch_table` against CSDUID 3542015 (Grey Highlands) and 3548094
+(Nipissing).

@@ -48,7 +48,15 @@ census); all 167 have data, so there are no placeholder rows. Exact counts are i
 Elliot Lake, Essa, Hawkesbury, Ingersoll, Kenora, Midland, Orillia, Owen Sound, Pembroke,
 Petawawa, Port Hope, Stratford, Tillsonburg, Timmins, Wasaga Beach, Woodstock — and 46 CSDs
 are published **quarterly**, not monthly. Find them with
-`HAVING count(DISTINCT extract(month FROM period)) < 12` (see the guide).
+`HAVING count(DISTINCT extract(month FROM period)) < 12` (see the guide). These are the same
+20 CMAs excluded from Absorbed Units / Unabsorbed Inventory below — CMHC's Market Absorption
+Survey covers CMAs of 100,000+ only, which is also roughly the monthly/quarterly line.
+
+**Absorbed Units / Unabsorbed Inventory cover fewer geographies than the other five series.**
+CMHC's Market Absorption Survey is scoped to homeowner/condo units in CMAs of 100,000+, so it
+never covers the 20 CMAs above or a further 47 (Absorbed Units) / 55 (Unabsorbed Inventory)
+CSDs. This mart drops those (geo, metric) rows entirely rather than carry a column of zeros —
+see "Column conventions".
 
 **Not covered:**
 
@@ -86,7 +94,8 @@ One row per (metric, geography, period, dimension, category) cell.
 | `category` | VARCHAR | Value within the dimension, e.g. `'Apartment'`, `'Rental'` |
 | `value` | DOUBLE | NULL when `is_suppressed` |
 | `reliability` | VARCHAR | Scss tables carry no reliability rating, so `'n/a'` on every non-suppressed row; NULL only when suppressed |
-| `is_suppressed` | BOOLEAN | TRUE where CMHC published `**`. Confined to the two per-unit metrics — see "Column conventions" |
+| `is_suppressed` | BOOLEAN | TRUE where CMHC published `**`, **or** where this mart nulled a value it has strong evidence was never really collected — see `is_mart_corrected` and "Column conventions" |
+| `is_mart_corrected` | BOOLEAN | TRUE only for the subset of `is_suppressed` rows this mart itself nulled (CMHC's own `**` cells are `is_suppressed` with this FALSE). Always check this before treating an `is_suppressed` row as CMHC's own confidentiality withholding |
 | `is_canonical` | BOOLEAN | Kept for parity with the rental mart. Each cell has exactly one source table, so this is TRUE on every row; `WHERE is_canonical` is harmless |
 | `source_survey` | VARCHAR | Always `'Scss'` |
 | `table_id` | VARCHAR | HMIP coordinate, e.g. `'1.2.1'` |
@@ -125,8 +134,8 @@ Row → Apartment → All, and Homeowner → Rental → Condo → Co-Op → Unkn
 ### `_meta`
 
 Single-row provenance: `built_at_utc`, `source_parquet_newest`, `portal_commit`,
-`n_observations`, `n_canonical`, `n_suppressed`, `n_province`, `n_cma`, `n_csd_with_data`,
-`n_csd_no_data`, `coverage_summary`. `portal_commit` is `git describe --always --dirty`: a
+`n_observations`, `n_canonical`, `n_suppressed`, `n_mart_corrected`, `n_province`, `n_cma`,
+`n_csd_with_data`, `n_csd_no_data`, `coverage_summary`. `portal_commit` is `git describe --always --dirty`: a
 `-dirty` suffix means the build ran on uncommitted code, so the named commit isn't the exact
 code that built it. (Builds before 2026-10-02 recorded plain HEAD without that check.)
 
@@ -146,7 +155,7 @@ Common shape:
 | `dwelling_type` or `intended_market` | VARCHAR |
 | `sort_order` | SMALLINT |
 | `n_starts` / `n_completions` / `n_under_construction` / `avg_months` / `n_absorbed` / `pct_absorbed_at_completion` / `n_unabsorbed` | DOUBLE |
-| `reliability`, `is_suppressed` | VARCHAR, BOOLEAN |
+| `reliability`, `is_suppressed`, `is_mart_corrected` | VARCHAR, BOOLEAN, BOOLEAN |
 | `source_survey`, `table_id`, `updated_at` | VARCHAR, VARCHAR, TIMESTAMP |
 
 ---
@@ -166,36 +175,81 @@ small number of completions makes the average unreliable:
 | Share Absorbed at Completion | <1% | 53% | 63% |
 
 CMHC itself never publishes `**` for the five count series — Starts, Completions, Under
-Construction, Absorbed Units, Unabsorbed Inventory. This mart marks a small number of
-Completions and Absorbed Units cells suppressed anyway, for a reporting gap CMHC's own data
-doesn't flag — see next paragraph. About 15% of all rows are suppressed; query
-`_meta.n_suppressed` for the live figure.
+Construction, Absorbed Units, Unabsorbed Inventory. This mart marks a small number of cells
+suppressed anyway, in two situations CMHC's own data doesn't flag (next two paragraphs). About
+16% of all rows are suppressed; query `_meta.n_suppressed` for the live figure — and
+`_meta.n_mart_corrected` (about 1%) for how many of those are this mart's own correction
+rather than CMHC's `**`. **Every `is_mart_corrected` row is also `is_suppressed`; the reverse
+isn't true** — check `is_mart_corrected` before treating a suppressed cell as CMHC's own
+confidentiality withholding.
 
 **2023–24 reporting gap in smaller centres — nulled, not left as a false zero.** Completions
 drops to 0 for *all* of 2023 and 2024, simultaneously, in dozens of unrelated small centres that
-had completions before and after — a geo-year dropout rate (nonzero year followed by zero) of
-75 in 2023 and 14 in 2024, against a background of ~2/year across the other 35 years of
-history (worst non-gap year: 6). No real construction market does that. It's CMHC not
-collecting or publishing for a stretch, not an absence of building, and it carries into the
-series derived from completions: Absorbed Units reads near-zero the same two years, and
-**Under Construction inflates**, since nothing gets drawn off the stock when completions go
-unreported (five small centres combined: 13,700 in 2022 → 31,470 in 2024 → 23,109 in 2025 once
-reporting resumed).
+had completions before — a geo-year dropout rate (nonzero year followed by zero) of 75 in 2023
+and 14 in 2024, against a background of ~2/year across the other 35 years of history (worst
+non-gap year: 6). No real construction market does that. It's CMHC not collecting or
+publishing for a stretch, not an absence of building, and it carries into the series derived
+from completions: Absorbed Units reads near-zero the same two years, and **Under Construction
+inflates**, since nothing gets drawn off the stock when completions go unreported (five small
+centres combined: 13,700 in 2022 → 31,470 in 2024 → 23,109 in 2025 once reporting resumed).
 
 The build detects this itself (`build_dmt_scss._find_reporting_gaps`) rather than hardcoding
 2023/2024: a year is a candidate gap year only if an unusual number of geographies drop from
-nonzero to zero in it (≥10, chosen from the gap above); a specific geo is only flagged if it's
-zero in *every* candidate year **and** has real activity both before and after — which is what
-excludes a geo that simply stopped for good, and the three CMAs (Owen Sound, Stratford,
-Tillsonburg) whose decline was partial rather than a clean drop to zero. Flagged Completions and
-Absorbed Units cells are set to `value = NULL`, `reliability = NULL`, `is_suppressed = TRUE` —
-every dimension and category for that (geo, metric, year), the same shape as any other withheld
-cell, so `WHERE NOT is_suppressed` is enough to exclude them. **Under Construction is left
-exactly as CMHC published it** — inflated and unflagged — because nulling a number CMHC
-actually printed would misrepresent their publication; the inflation is a documented side
-effect of fixing Completions, not a mart bug to null away on its own. Starts and the Ontario
-province series are unaffected. Outside this gap, in these same geographies, a 0 in a count
-series is a true zero.
+nonzero to zero in it (≥10, chosen from the gap above). Within a candidate year, a geo is
+flagged if that specific year is zero **and** it has real activity in some earlier year —
+years are judged independently per geo, and "after" evidence is deliberately not required:
+
+- A geo can be flagged for one gap year and not another — Kincardine and Lambton Shores each
+  have a real-looking 2023 (one stray nonzero quarter, a plausible annual total) but a clean
+  zero 2024, so only 2024 is nulled for them.
+- "After" isn't required because several affected geos (Erin, Penetanguishene) hadn't
+  recovered as of this pull — both were zero every quarter from 2023 through the latest
+  2026 data, after decades of near-continuous activity. Requiring recovery would have left
+  them as false zeros purely because the gap, for them, hadn't resolved yet in our snapshot.
+- A geo whose *first ever* observation falls inside a gap year is excluded, since it has
+  nothing earlier to compare against — Essa, first tracked 2023 Q1, reads zero completions
+  through 2024 and real completions from 2025. Given completions lag starts by the
+  construction period and Essa's first starts are also 2023, this is plausibly just a new
+  area with nothing finished yet, not evidence of the gap.
+
+90 geographies are flagged for Completions, 29 for Absorbed Units. Flagged cells are set to
+`value = NULL`, `reliability = NULL`, `is_suppressed = TRUE`, `is_mart_corrected = TRUE` — every
+dimension and category for that (geo, metric, year), the same shape as any other withheld cell,
+so `WHERE NOT is_suppressed` is enough to exclude them. **Under Construction is left exactly as
+CMHC published it** — inflated and unflagged — because nulling a number CMHC actually printed
+would misrepresent their publication; the inflation is a documented side effect of fixing
+Completions, not a mart bug to null away on its own. Starts and the Ontario province series are
+unaffected. Outside this gap, in these same geographies, a 0 in a count series is a true zero.
+
+**Length of Construction, 1992–93 — every cell was 0.0, not suppressed.** 0 months to complete
+a unit is physically impossible, so any such value is corrupt by construction. In every year
+from 1990 to 2026 except two, 0.2–1.7% of non-null Length of Construction cells read exactly
+0.0 (plausibly real — a single fast placement rounding down). In 1992 and 1993, **100.0%** did
+(956 of 956 cells; 902 of 902). `build_dmt_scss._find_corrupted_zero_years` flags a year when
+the zero rate clears 10% (comfortably below 100%, comfortably above the ~1% background) and
+nulls every cell for that metric in that year — geography-independent, unlike the Completions
+gap, since this affects every geo at once rather than specific ones dropping out.
+
+**Absorbed Units / Unabsorbed Inventory — 20 CMAs and 47–55 CSDs were never surveyed, not
+zero.** CMHC's Market Absorption Survey covers homeowner/condo units in CMAs of 100,000+ only.
+The 20 smaller CMAs (the same 20 that publish quarterly — see "Scope") and a further 47
+(Absorbed Units) / 55 (Unabsorbed Inventory) of their CSDs read exactly 0 for *every single
+period* they have, 1990–2026 — unlike the 2023–24 gap, there's no surrounding real activity to
+compare against, because these places were simply never in the survey's universe.
+`build_dmt_scss._drop_unsurveyed_geos` removes these (geo, metric) rows entirely rather than
+null them in place: there's no cell CMHC ever meant to fill here, so a null row would still
+misstate that something was published (and withheld) for it. Query
+`absorbed_units_by_dwelling_type` / `unabsorbed_inventory_by_dwelling_type` for a geo in this
+set and you'll correctly get nothing back, not zeros.
+
+**Two CSDs are zero for their entire tracked history, and are left as-is.** Grey Highlands and
+Nipissing, Unorganized, North Part read 0 for every metric, every period, since being added to
+CMHC's tracking (2023 and 2017 respectively) — verified live against HMIP, not a pull bug (see
+DATA_DISCOVERY.md 2026-10-05). Unlike the Completions gap, there's no population-level evidence
+these are part of a systemic failure — nothing here was ever flagged as a mass dropout — so the
+mart doesn't null them. It's plausibly genuine: both are small, slow-growing rural
+municipalities, and several other CSDs started tracking in 2023 alongside Grey Highlands with
+the same initial silence.
 
 **Quarterly areas and the province series.** The province row is CMHC's own Ontario series,
 not the sum of the CMA rows. Recently it's built like this: in 2026 it equals the sum of the
@@ -238,9 +292,13 @@ Intended Market tables Single-only. That build was committed in `967b029`; its
 | Ontario apartment starts vs StatCan | 2022: 50,803; 2024: 45,936. StatCan 34-10-0135 (all areas): 51,055 / 46,096 (99.5% / 99.7%). 34-10-0154 (centres 10,000+): 48,837 / 44,267. StatCan figures as reported by the external review, not fetched here |
 | Share Absorbed at Completion | Real values (was 100% null from a `%`-parsing bug in `tidy`) |
 | 2023–24 geo-year dropout rate (nonzero → zero) vs. background | Completions: 75 / 14 vs. median 2, max 6 elsewhere in 1990–2026. Absorbed Units: 16 / 12 vs. median 2, max 4. Nulled accordingly — see "Column conventions" |
+| Length of Construction zero-rate by year | 1992 / 1993: 100.0% of non-null cells. Every other year, 1990–2026: 0.2–1.7%. Nulled accordingly |
+| CMA-by-CMA, month-by-month comparison against StatCan 34-10-0154 | Not run in this repo's build. A second external review reports running it for all 15 of our CMAs that are true (100,000+) CMAs: equal in every cell from 2023 on; each series within 1% over 1990–2026; the only differences are Ottawa (Ontario part, 2003–2022, up to +13% in a year) and Kitchener (2019-09, 6 units) — see "FYI: unexplained, probably not bugs" below. As reported by the review, not independently run here |
 
-Not run in this repo's build: a CMA-by-CMA, month-by-month comparison against StatCan
-34-10-0154.
+Independent `psql`/`duckdb` re-verification of the figures above is encouraged before relying
+on them for anything consequential — both external reviews were read and checked against this
+mart's own data (see DATA_DISCOVERY.md 2026-10-02/04/05), not against a second copy of the
+source CSVs.
 
 ---
 
@@ -306,6 +364,8 @@ SELECT * FROM _meta;
 ## What's NOT in the file
 
 - **Ontario CSDs outside a CMA/CA**, **Canada and other provinces** — see "Scope".
+- **Absorbed Units / Unabsorbed Inventory for 20 CMAs and 47–55 CSDs** — outside CMHC's Market
+  Absorption Survey scope (CMAs of 100,000+). See "Column conventions".
 - **Snapshot listing tables** (HMIP's Provinces / Centres / Census Subdivision / Survey Zone /
   Neighbourhood / Census Tract breakdowns). They add only the latest period for geographies
   the mart already has, and the Centres listing measures a different universe ("CMAs, CAs
@@ -357,10 +417,39 @@ blank name and HMIP 500s on it (DATA_DISCOVERY.md 2026-10-02).
 ## Known limits
 
 - **2023–24 small-centre reporting gap** — Completions and Absorbed Units are nulled
-  (`is_suppressed`) for ~71 / ~16 geographies in 2023–24; Under Construction is left inflated
-  and unflagged for the same geographies. See "Column conventions".
+  (`is_suppressed` + `is_mart_corrected`) for 90 / 29 geographies in 2023–24; Under Construction
+  is left inflated and unflagged for the same geographies. See "Column conventions".
+- **Length of Construction, 1992–93** — every cell nulled, the same two ways. See "Column
+  conventions".
+- **Absorbed Units / Unabsorbed Inventory** don't cover 20 CMAs and 47–55 CSDs at all (dropped,
+  not nulled — CMHC's survey never included them). See "Column conventions".
+- **Grey Highlands and Nipissing, Unorganized, North Part** are zero for every metric, every
+  period they've been tracked — left as-is, not treated as part of the reporting gap. See
+  "Column conventions".
 - **Quarterly areas** don't line up with monthly ones month by month, and **CSDs under-sum
   their CMA in older years** — see "Column conventions".
 - **The mart is a snapshot.** Scss publishes monthly, so a month-old mart is already behind.
 - **The HMIP catalogue drifts.** See [DATA_DISCOVERY.md](DATA_DISCOVERY.md) — this mart has
-  already been bitten twice (the filter bug and the `%` parse bug).
+  already been bitten three times (the filter bug, the `%` parse bug, and the "not collected
+  reads as 0" family of bugs this entry's three items above all come from).
+
+---
+
+## FYI: unexplained, probably not bugs
+
+Surfaced by the same external review that found the issues above; checked against this mart's
+own data and left alone — flagged here so the next person doesn't re-investigate from scratch.
+
+- **Ottawa runs ~4.5% above StatCan 34-10-0154 every year from 2003 to 2022** (up to +13% in a
+  single year), identical before 2003 and from 2023 on. Both figures are reportedly the
+  Ontario part of the Ottawa–Gatineau CMA, so the Quebec side isn't the explanation. Cause
+  unknown.
+- **A CA's own total sometimes exceeds the sum of its CSDs by a wide margin** — reported at
+  Hawkesbury (CSDs sum to 32% of the CA, 2015–2025), Midland (60%), Brockville (88%). This is
+  the mirror image of the under-summing in "Column conventions" above, at a more extreme
+  magnitude for these three specifically; not otherwise investigated.
+- **CSDs occasionally sum to just above their CMA** — reported at 14 Starts cells, 10
+  Completions, 32 Under Construction (of 11,208 each), mostly London in 1999–2001, by at most
+  85 units. Noise-level; not investigated.
+- **Length of Construction has outlier highs** — e.g. 250 months reported for a single
+  homeowner unit, Pelham, 2009-08. Plausible for a one-off stalled project; not corrected.

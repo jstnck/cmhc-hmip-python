@@ -44,6 +44,7 @@ erDiagram
         DOUBLE    value
         VARCHAR   reliability  "n/a, or NULL = suppressed"
         BOOLEAN   is_suppressed
+        BOOLEAN   is_mart_corrected "TRUE subset of is_suppressed: WE nulled it, not CMHC's **"
         BOOLEAN   is_canonical "always TRUE here"
         VARCHAR   source_survey "always Scss"
         VARCHAR   table_id
@@ -84,6 +85,7 @@ erDiagram
         DOUBLE   the_value "n_starts, n_completions, avg_months, ..."
         VARCHAR  reliability
         BOOLEAN  is_suppressed
+        BOOLEAN  is_mart_corrected
         VARCHAR  source_survey
         VARCHAR  table_id
         TIMESTAMP updated_at
@@ -168,10 +170,9 @@ ORDER BY 1, 2;
 
 ### The 2023–24 small-centre reporting gap — already handled
 
-For ~71 geographies, CMHC stopped reporting Completions for all of 2023 and 2024; ~16 of
-those also drop out in Absorbed Units. The build detects this (a mass dropout from nonzero to
-zero, not a hand-picked year list) and nulls those cells, so `WHERE NOT is_suppressed` is all
-you need:
+For 90 geographies, CMHC stopped reporting Completions for 2023 and/or 2024; 29 of those also
+drop out in Absorbed Units. The build detects this (a mass dropout from nonzero to zero, not a
+hand-picked year list) and nulls those cells, so `WHERE NOT is_suppressed` is all you need:
 
 ```sql
 SELECT geo_name, period, n_completions
@@ -190,6 +191,37 @@ FROM   under_construction_by_dwelling_type
 WHERE  geo_name = 'Collingwood' AND dwelling_type = 'All'
 ORDER BY period;
 -- climbs through 2023-24 as completions go unreported, then drops once reporting resumes
+```
+
+### Checking a cell is CMHC's own suppression, not this mart's
+
+`is_suppressed` covers both CMHC's native `**` cells and the ones this mart nulled itself (the
+2023–24 gap above, and Length of Construction's 1992–93 — next section). `is_mart_corrected`
+tells you which:
+
+```sql
+SELECT geo_name, period, is_suppressed, is_mart_corrected
+FROM   completions_by_dwelling_type
+WHERE  geo_name = 'Collingwood' AND dwelling_type = 'All' AND period_year = 2023
+ORDER BY period;
+-- is_suppressed = TRUE, is_mart_corrected = TRUE: this mart's call, not CMHC's
+```
+
+### Length of Construction: 1992 and 1993 are also nulled
+
+Every non-null cell in those two years read exactly 0.0 months — physically impossible, not a
+real reading. Already nulled; `NOT is_suppressed` (see the per-unit-metrics section above)
+excludes 1992–93 the same way it excludes CMHC's own `**` cells.
+
+### Absorbed Units / Unabsorbed Inventory: some geos just aren't in these two tables
+
+CMHC's Market Absorption Survey only covers CMAs of 100,000+. 20 smaller CMAs (Collingwood,
+Timmins, …) and 47–55 of their CSDs have **no rows at all** in `absorbed_units_by_*` /
+`unabsorbed_inventory_by_*` — not zeros, no rows:
+
+```sql
+SELECT count(*) FROM absorbed_units_by_dwelling_type WHERE geo_name = 'Collingwood';
+-- 0 -- expected; Collingwood was never in this survey's universe, not withheld
 ```
 
 ### What share of starts are rental-intended?
@@ -271,11 +303,14 @@ SELECT max(updated_at) AS freshest, min(updated_at) AS stalest FROM scss_observa
 | Sum CMAs expecting the Ontario figure | don't — the province is CMHC's own series; CMAs add up to 87–98% of it annually, and single months can differ either way |
 | Compare quarterly areas, or province vs CMA | use quarters or years, not single months — quarterly rows are dated at the quarter's first month, and the province books them in its last |
 | Sum a CMA's CSDs | matches the CMA in 98% of 2020s months, but CSDs sum low further back (2021 boundaries vs older CMA figures) — use the CMA row for CMA totals |
-| See `value = 0` in a count metric | a true zero. The 2023–24 reporting gap (Completions/Absorbed Units, ~71/~16 geos) is already nulled, not left as 0 — see below |
+| See `value = 0` in a count metric | a true zero. The 2023–24 reporting gap (Completions/Absorbed Units, 90/29 geos) is already nulled, not left as 0 — see below |
 | See Under Construction climb oddly in 2023–24 for a small centre | the 2023–24 gap inflates it; CMHC's own published number, left as-is |
-| Use Length of Construction / Share Absorbed | filter `NOT is_suppressed`; ~half of CMA and ~60% of CSD cells are `**` |
+| Need to tell CMHC's own `**` apart from this mart's nulling | check `is_mart_corrected` — TRUE only for this mart's own calls |
+| Use Length of Construction / Share Absorbed | filter `NOT is_suppressed`; ~half of CMA and ~60% of CSD cells are `**` (plus 1992–93 for Length of Construction, nulled by this mart) |
+| Look for a CMA/CSD in `absorbed_units_by_*` or `unabsorbed_inventory_by_*` and get nothing | expected for ~20 CMAs / 47–55 CSDs below CMHC's 100,000+ Market Absorption Survey threshold — not withheld, never surveyed |
 | Read the absorption series | homeowner and condominium units only, counted when **sold**; rental units aren't tracked |
 | Look for the `'Unknown'` intended market | exists only for Starts and Under Construction; Absorbed Units has Homeowner / Condo / All only |
+| See a CSD that's zero for its *entire* history | Grey Highlands / Nipissing, Unorganized, North Part — left as-is; no evidence they're part of the reporting gap, just small and newly tracked |
 | Want logical category order | `ORDER BY sort_order` |
 | Filter on `reliability IN ('a','b')` | you'll get nothing — Scss has no reliability ratings (`'n/a'` throughout) |
 | Want "Semi-detached" or "Co-op" | the categories are `'Semi-Detached'` and `'Co-Op'` |
