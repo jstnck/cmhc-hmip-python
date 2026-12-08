@@ -1,4 +1,4 @@
-# Instructions for Claude
+# Instructions for Users
 
 This project's two non-negotiable values are **accuracy** and **completeness**. Velocity, feature count, cleverness — none of that matters next to those two. A shipped result that misrepresents the data (silently dropping rows, mismatching joins, accepting nulls without checking) is worse than no result at all. A half-empty map that *looks* authoritative makes us look like fools when someone notices the data does exist; a sparse map that's *honest* about what's missing is fine.
 
